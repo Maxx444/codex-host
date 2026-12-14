@@ -83,6 +83,8 @@ import {
   CODEX_INSTALLATION_STATUS_METHOD,
   CODEX_STATUS_METHOD,
 } from "./codex-engine.js";
+import { CODEX_RESET_CREDITS_CONSUME_METHOD } from "./codex-accounts.js";
+import { HARNESS_AUTH_METHOD } from "./harness-auth.js";
 
 /** Authenticated local owner channel. Notifications invalidate state; they are
  * NOT appendable transcript deltas. Clients reconcile absolute snapshots. */
@@ -270,6 +272,7 @@ export const CLIENT_CHANNEL_METHODS = [
   CODEX_INSTALLATION_METHOD,
   CODEX_INSTALLATION_START_METHOD,
   CODEX_INSTALLATION_STATUS_METHOD,
+  CODEX_RESET_CREDITS_CONSUME_METHOD,
   "codexhost/harness/launch-settings/get",
   "codexhost/harness/launch-settings/set",
   "codexhost/harness/web-ui/open",
@@ -277,6 +280,7 @@ export const CLIENT_CHANNEL_METHODS = [
   "codexhost/harness/accounts/list",
   "codexhost/harness/accounts/inspect",
   "codexhost/harness/credential-imports",
+  HARNESS_AUTH_METHOD,
   "codexhost/account/list",
   "codexhost/account/refresh",
   "codexhost/account/usage/inspect",
