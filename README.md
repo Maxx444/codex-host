@@ -8,6 +8,8 @@
   </picture>
 </p>
 
+<p><sub>Fork of <a href="https://github.com/BytePioneer-AI/codex-host">BytePioneer-AI/codex-host</a></sub></p>
+
 <p>
   <strong>English</strong> ·
   <a href="docs/project/README.zh-CN.md">简体中文</a> ·

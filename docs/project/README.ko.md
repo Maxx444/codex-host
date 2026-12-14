@@ -8,6 +8,8 @@
   </picture>
 </p>
 
+<p><sub><a href="https://github.com/BytePioneer-AI/codex-host">BytePioneer-AI/codex-host</a>에서 포크한 프로젝트입니다.</sub></p>
+
 <p>
   <a href="../../README.md">English</a> ·
   <a href="README.zh-CN.md">简体中文</a> ·

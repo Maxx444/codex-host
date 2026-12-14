@@ -8,6 +8,8 @@
   </picture>
 </p>
 
+<p><sub>本项目是 <a href="https://github.com/BytePioneer-AI/codex-host">BytePioneer-AI/codex-host</a> 的分支。</sub></p>
+
 <p>
   <a href="../../README.md">English</a> ·
   <strong>简体中文</strong> ·
