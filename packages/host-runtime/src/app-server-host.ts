@@ -253,6 +253,7 @@ import {
   type HarnessPluginDescriptor,
   externalThreadForkParamsSchema,
   clientThreadPinParamsSchema,
+  clientThreadPinReorderSchema,
   clientThreadSectionMoveSchema,
   clientThreadTreeReadParamsSchema,
   CLIENT_THREAD_SECTION_MUTATIONS,
@@ -350,6 +351,10 @@ import {
   listExternalItems,
   listExternalTurns,
 } from "./external-thread-history.js";
+import {
+  ExternalThreadSearchRequestError,
+  searchExternalThreadOccurrences,
+} from "./external-thread-search.js";
 import { executeExternalThreadRollback } from "./external-thread-rollback.js";
 import {
   createExternalThreadRecordInput,
@@ -649,8 +654,10 @@ import {
   decodeThreadListRequest,
   encodeJsonFrame,
   mapExternalThreadHarnessError,
+  projectCodexRateLimitSnapshotToCredits,
   projectCodexRateLimitsToCredits,
   observeCodexRateLimitResetCredits,
+  observeCodexRateLimitSnapshot,
   observeCodexRateLimits,
   observeDeletedProject,
   parseJsonFrame,
@@ -696,6 +703,7 @@ export interface AppServerHostOptions {
    */
   sharedExternalStoreOwner?: {
     isClosed(): boolean;
+    runPinnedList(read: () => Promise<void>): Promise<void>;
     listRuntimeState(threadId: string): ExternalThreadListRuntimeState | null;
     projectSectionPlacements(placements: StoredSectionPlacementV1[]): StoredSectionPlacementV1[];
   };
@@ -2247,7 +2255,7 @@ export class AppServerHost {
               groups: {
                 listForThread: (threadId, callerThreadId) =>
                   this.#groups.listForThread(threadId, callerThreadId),
-                read: (input) => this.#groups.read(input),
+                read: (input, callerThreadId) => this.#groups.read(input, callerThreadId),
                 readMemoryFromCli: (input, callerThreadId) =>
                   this.#groups.readMemoryFromCli(input, callerThreadId),
                 updateMemoryFromCli: (input, callerThreadId) =>
@@ -2255,7 +2263,8 @@ export class AppServerHost {
                 postFromCli: (input, handles, threadId) =>
                   this.#groups.postFromCli(input, handles, threadId),
                 rebindMemberFromCli: (input) => this.#groups.rebindMemberFromCli(input),
-                resetMember: (input) => this.#groups.resetMember(input),
+                resetMemberFromCli: (input, callerThreadId) =>
+                  this.#groups.resetMemberFromCli(input, callerThreadId),
                 resetMembers: (input) => this.#groups.resetMembers(input),
                 activeNativeThreadIds: () =>
                   [...this.#activeOfficialTurns.keys()].filter((id) =>
@@ -2544,8 +2553,16 @@ export class AppServerHost {
         this.#listUnloadedExternalQueue(request, threadId),
       handleExternalQueueRequest: (request, thread) =>
         this.#handleExternalQueueRequest(request, thread),
-      listSectionThreads: (request, frame, query) =>
-        this.#listSectionThreads(request, frame, query),
+      listSectionThreads: (request, frame, query) => {
+        const read = () => this.#listSectionThreads(request, frame, query);
+        if (query.sectionId !== PINNED_THREAD_SECTION_ID) return read();
+        // Codex announces a native move before External anchors have been saved.
+        // A Desktop refresh triggered by that event must read both sides together.
+        return (
+          this.#activeSharedExternalStoreOwner()?.runPinnedList(read) ??
+          this.#runSectionOperation(read)
+        );
+      },
       listThreads: (request, listRequest, origin) =>
         this.#listThreads(request, listRequest, origin),
       runSectionOperation: (run) => this.#runSectionOperation(run),
@@ -2564,6 +2581,10 @@ export class AppServerHost {
         this.#listExternalHistory(request, thread, params, historyFresh),
       listColdExternalHistory: (request, cold, params) =>
         this.#listColdExternalHistory(request, cold, params),
+      searchExternalThreadOccurrences: (request, thread, historyFresh) =>
+        this.#searchExternalThreadOccurrences(request, thread, historyFresh),
+      searchColdExternalThreadOccurrences: (request, cold) =>
+        this.#searchColdExternalThreadOccurrences(request, cold),
       startExternalTurn: (request, thread) => this.#startExternalTurn(request, thread),
       steerExternalTurn: (request, thread) => this.#steerExternalTurn(request, thread),
       interruptExternalTurn: (request, thread, requestedTurnId) =>
@@ -3165,6 +3186,7 @@ export class AppServerHost {
     return {
       isClosed: () =>
         this.#closeRequested || this.#desktopInputEnded || Boolean(this.#options.sharedThreads),
+      runPinnedList: (read) => this.#runSectionOperation(read),
       listRuntimeState: (threadId) => this.#listRuntimeState(threadId),
       projectSectionPlacements: (placements) => this.#sectionDefinitions.project(placements),
     };
@@ -4156,7 +4178,8 @@ export class AppServerHost {
           !this.#options.externalOnly &&
           shared.options.delegateCreates &&
           (request.method === "thread/section/move" ||
-            request.method === "codexhost/thread/pins/set");
+            request.method === "codexhost/thread/pins/set" ||
+            request.method === "codexhost/thread/pins/reorder");
         const reply = ownerMove
           ? await shared.routeSectionWrite(request, async (threadId) => {
               return (
@@ -4257,7 +4280,8 @@ export class AppServerHost {
 
     if (
       request.method === "codexhost/thread/pins/list" ||
-      request.method === "codexhost/thread/pins/set"
+      request.method === "codexhost/thread/pins/set" ||
+      request.method === "codexhost/thread/pins/reorder"
     ) {
       this.#dispatchDesktopReply(request, () => this.#handleThreadPins(request));
       return;
@@ -4761,6 +4785,9 @@ export class AppServerHost {
     if (accountScopedNotification) {
       if (parsed.method === "account/updated") this.#officialRateLimits.reset(input.accountId);
     }
+    const rateLimitSnapshot = observeCodexRateLimitSnapshot(parsed);
+    if (rateLimitSnapshot)
+      this.#officialRateLimits.observeSnapshot(input.accountId, rateLimitSnapshot);
     const rateLimits = observeCodexRateLimits(parsed);
     if (rateLimits) this.#officialRateLimits.observe(input.accountId, rateLimits);
     // Owner already rejects retired generations.
@@ -5316,11 +5343,14 @@ export class AppServerHost {
       } else {
         const response = await readRateLimits().catch(() => null);
         if (response) {
+          const observedSnapshot = observeCodexRateLimitSnapshot(response);
           const observedUsage = observeCodexRateLimits(response);
           const resetCredits = observeCodexRateLimitResetCredits(response);
           usage = observedUsage;
-          accountCredits = projectCodexRateLimitsToCredits(observedUsage, resetCredits);
-          if (observedUsage) {
+          accountCredits =
+            projectCodexRateLimitSnapshotToCredits(observedSnapshot, resetCredits) ??
+            projectCodexRateLimitsToCredits(observedUsage, resetCredits);
+          if (observedSnapshot || observedUsage) {
             freshness = "live";
             observedAt = new Date().toISOString();
           }
@@ -7911,17 +7941,32 @@ export class AppServerHost {
       request.method === "codexhost/thread/pins/set"
         ? clientThreadPinParamsSchema.safeParse(request.params)
         : undefined;
-    if (change && !change.success) {
+    const move =
+      request.method === "codexhost/thread/pins/reorder"
+        ? clientThreadPinReorderSchema.safeParse(request.params)
+        : undefined;
+    if ((change && !change.success) || (move && !move.success)) {
       await this.#writer.json(rpcError(request, -32602, "Invalid Thread pin parameters"));
       return;
     }
     try {
       await this.#waitForPlugins();
-      const threadIds = await this.#runSectionOperation(() =>
-        change?.success
-          ? this.#threadPins.set(change.data.threadId, change.data.pinned)
-          : this.#threadPins.list(),
-      );
+      const threadIds = await this.#runSectionOperation(async () => {
+        if (change?.success) return this.#threadPins.set(change.data.threadId, change.data.pinned);
+        if (!move?.success) return this.#threadPins.list();
+        const { threadId } = move.data;
+        return this.#threadPins.reorder(move.data, async (nativeMoved) => {
+          this.clientEvents.changed(threadId, "codexhost/thread/pins/changed");
+          await this.#publishSectionsChanged();
+          // Native Codex only announces moves that change its own subsequence.
+          if (!nativeMoved) {
+            await this.#writer.json({
+              method: "thread/section/changed",
+              params: { threadId, sectionId: PINNED_THREAD_SECTION_ID },
+            });
+          }
+        });
+      });
       await this.#writer.json(rpcEnvelope(request, { result: { threadIds } }));
       if (change?.success)
         this.clientEvents.changed(change.data.threadId, "codexhost/thread/pins/changed");
@@ -9100,9 +9145,12 @@ export class AppServerHost {
 
   #officialAccountCredits(accountId: string | undefined): AccountCreditsSnapshot | null {
     if (!accountId) return null;
-    return projectCodexRateLimitsToCredits(
-      this.#officialRateLimits.get(accountId),
-      this.#officialRateLimits.getResetCredits(accountId),
+    const resetCredits = this.#officialRateLimits.getResetCredits(accountId);
+    return (
+      projectCodexRateLimitSnapshotToCredits(
+        this.#officialRateLimits.getSnapshot(accountId),
+        resetCredits,
+      ) ?? projectCodexRateLimitsToCredits(this.#officialRateLimits.get(accountId), resetCredits)
     );
   }
 
@@ -10485,6 +10533,14 @@ export class AppServerHost {
     let cwd = params.cwd;
     let projectlessWorkspace: StoredThreadRecordV1["projectlessWorkspace"] =
       group?.projectlessWorkspace;
+    if (
+      params.attachedToThreadId !== undefined &&
+      (params.projectlessWorkspace !== undefined || projectlessWorkspace !== undefined)
+    ) {
+      this.#routeObservationTracker.rejectCreate(request.id);
+      await write(rpcError(request, -32602, "Invalid attachedToThreadId option"));
+      return;
+    }
     if (params.projectlessWorkspace !== undefined) {
       const choice = clientProjectlessWorkspaceSchema.safeParse(params.projectlessWorkspace);
       if (!choice.success || cwd !== undefined || params.ephemeral === true) {
@@ -10526,6 +10582,35 @@ export class AppServerHost {
       await write(rpcError(request, -32602, "Project is unavailable"));
       return;
     }
+    let attachedToThreadId: HostThreadId | undefined;
+    if (params.attachedToThreadId !== undefined) {
+      const parsedParent = hostThreadIdSchema.safeParse(params.attachedToThreadId);
+      if (
+        !parsedParent.success ||
+        prewarm ||
+        params.ephemeral === true ||
+        params.historyMode !== "paginated" ||
+        projectId !== undefined ||
+        projectlessWorkspace !== undefined
+      ) {
+        this.#routeObservationTracker.rejectCreate(request.id);
+        await write(rpcError(request, -32602, "Invalid attachedToThreadId option"));
+        return;
+      }
+      const externalParent = await this.#repository.find(parsedParent.data);
+      if (
+        externalParent &&
+        (externalParent.archived ||
+          externalParent.ephemeral ||
+          externalParent.subagent ||
+          externalParent.attachedToThreadId)
+      ) {
+        this.#routeObservationTracker.rejectCreate(request.id);
+        await write(rpcError(request, -32602, "attachedToThreadId requires a visible parent"));
+        return;
+      }
+      attachedToThreadId = parsedParent.data;
+    }
 
     const recordInput = createExternalThreadRecordInput({
       harnessId: adapter.harnessId,
@@ -10533,6 +10618,7 @@ export class AppServerHost {
       transportModelId,
       ...(projectId === undefined ? {} : { projectId }),
       ...(projectlessWorkspace ? { projectlessWorkspace } : {}),
+      ...(attachedToThreadId ? { attachedToThreadId, inheritedTurnCount: 0 } : {}),
       ephemeral: params.ephemeral === true,
       historyMode: params.historyMode === "paginated" ? "paginated" : "legacy",
       ...(group ? { title: group.title } : {}),
@@ -10631,6 +10717,14 @@ export class AppServerHost {
           (record.state === "ready" || (record.pendingInjectedText?.length ?? 0) > 0)
         ) {
           await this.#notifyExternalThreadStarted(thread);
+        }
+        if (attachedToThreadId && record.ephemeral !== true) {
+          this.#client.noteExternalThread(externalThread.id);
+          this.#client.clientEvents.relatedThreadsChanged(
+            attachedToThreadId,
+            "sidechat",
+            externalThread.id,
+          );
         }
       } catch {
         this.#externalRuntime.remove(record.hostThreadId);
@@ -11449,6 +11543,70 @@ export class AppServerHost {
           error instanceof ExternalHistoryRequestError
             ? error.message
             : "External Thread history projection failed",
+        ),
+      );
+    }
+  }
+
+  async #searchColdExternalThreadOccurrences(
+    request: JsonRpcRequest,
+    cold: Extract<ExternalThreadColdRead, { kind: "cold" }>,
+  ): Promise<void> {
+    await this.#writeExternalThreadSearchResult(
+      request,
+      cold.record.hostThreadId,
+      ownTurns(cold.record, cold.turns),
+    );
+  }
+
+  async #searchExternalThreadOccurrences(
+    request: JsonRpcRequest,
+    thread: ExternalThread,
+    historyFresh: boolean,
+  ): Promise<void> {
+    if (!thread.hasLoadedHistory && (thread.running || thread.admittingTurnId)) {
+      await this.#writer.json(
+        rpcError(request, -32076, "External Thread history is not loaded; retry search"),
+      );
+      return;
+    }
+    const params = requestObject(request);
+    const hasCursor = typeof params.cursor === "string" && params.cursor.length > 0;
+    if (
+      !thread.running &&
+      !thread.admittingTurnId &&
+      !historyFresh &&
+      !(hasCursor && thread.hasLoadedHistory)
+    ) {
+      const refreshed = await this.#refreshExternalThread(thread, { preserveUpdatedAt: true });
+      if (refreshed) {
+        await this.#writer.json(rpcError(request, refreshed.code, refreshed.message));
+        return;
+      }
+    }
+    await this.#writeExternalThreadSearchResult(
+      request,
+      thread.id,
+      this.#externalHistoryTurns(thread, true),
+    );
+  }
+
+  async #writeExternalThreadSearchResult(
+    request: JsonRpcRequest,
+    threadId: string,
+    turns: readonly JsonObject[],
+  ): Promise<void> {
+    try {
+      const result = searchExternalThreadOccurrences(threadId, turns, requestObject(request));
+      await this.#writer.json(rpcEnvelope(request, { result }));
+    } catch (error: unknown) {
+      await this.#writer.json(
+        rpcError(
+          request,
+          error instanceof ExternalThreadSearchRequestError ? -32602 : -32076,
+          error instanceof ExternalThreadSearchRequestError
+            ? error.message
+            : "External Thread search failed",
         ),
       );
     }
