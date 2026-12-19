@@ -1,4 +1,9 @@
 import {
+  GROUP_ATTACHMENT_RPC_MAX_BASE64_LENGTH,
+  GROUPS_OPEN_LOCAL_FILE_METHOD,
+  GROUPS_READ_ATTACHMENT_IMAGE_METHOD,
+  GROUPS_RPC_METHODS,
+  GROUPS_UPLOAD_ATTACHMENT_METHOD,
   HARNESS_INSTALLATION_START_METHOD,
   HARNESS_LAUNCH_SETTINGS_GET_METHOD,
   HARNESS_LAUNCH_SETTINGS_SET_METHOD,
@@ -27,6 +32,7 @@ import {
   HARNESS_PLUGIN_LIST_METHOD,
   HARNESS_WEB_UI_OPEN_METHOD,
   THREAD_FORK_METHOD,
+  THREAD_HANDOFF_CAPABILITIES_METHOD,
   THREAD_HANDOFF_METHOD,
   THREAD_INSPECT_METHOD,
   THREAD_MODEL_SELECT_METHOD,
@@ -701,6 +707,7 @@ describe("Renderer fixed Model request client", () => {
       "getHostExtensionSettings",
       "getMacOsSigningStatus",
       "getReleaseAnnouncement",
+      "handoffCapabilities",
       "handoffThread",
       "harnessAuth",
       "hasDesktopThread",
@@ -1432,6 +1439,48 @@ describe("Renderer fixed Model request client", () => {
     expect(sendRequest).toHaveBeenCalledOnce();
   });
 
+  it("probes handoff capabilities without sticking unsupported responses across Threads or upgrades", async () => {
+    const sendRequest = vi
+      .fn()
+      .mockRejectedValueOnce(Object.assign(new Error("Method not found"), { code: -32601 }))
+      .mockRejectedValueOnce(
+        Object.assign(
+          new Error(`Invalid request: unknown variant \`${THREAD_HANDOFF_CAPABILITIES_METHOD}\``),
+          { code: -32600 },
+        ),
+      )
+      .mockResolvedValueOnce({ watchRebindV1: true })
+      .mockResolvedValueOnce({ watchRebindV1: false })
+      .mockRejectedValueOnce(new Error("Connection lost"));
+    const client = createRendererModelClient([{ sendRequest }]);
+    if (!client?.handoffCapabilities) throw new Error("Expected handoffCapabilities");
+
+    const sharedThread = hostThreadIdSchema.parse("thread-shared");
+    const localThread = hostThreadIdSchema.parse("thread-local");
+    await expect(client.handoffCapabilities({ sourceThreadId: sharedThread })).resolves.toEqual({
+      watchRebindV1: false,
+    });
+    await expect(client.handoffCapabilities({ sourceThreadId: sharedThread })).resolves.toEqual({
+      watchRebindV1: false,
+    });
+    await expect(client.handoffCapabilities({ sourceThreadId: localThread })).resolves.toEqual({
+      watchRebindV1: true,
+    });
+    await expect(client.handoffCapabilities({ sourceThreadId: localThread })).resolves.toEqual({
+      watchRebindV1: false,
+    });
+    await expect(client.handoffCapabilities({ sourceThreadId: localThread })).rejects.toThrow(
+      "Connection lost",
+    );
+    expect(sendRequest).toHaveBeenCalledTimes(5);
+    expect(sendRequest).toHaveBeenNthCalledWith(1, THREAD_HANDOFF_CAPABILITIES_METHOD, {
+      sourceThreadId: sharedThread,
+    });
+    expect(sendRequest).toHaveBeenNthCalledWith(3, THREAD_HANDOFF_CAPABILITIES_METHOD, {
+      sourceThreadId: localThread,
+    });
+  });
+
   it("validates and sends Host extension asset, settings, and backend invoke RPCs", async () => {
     const asset = { mimeType: "image/png", base64: "AAAA", digest: "a".repeat(64) };
     const settings = { settingsRevision: 2, values: { opacity: 0.85, theme: "aurora" } };
@@ -1630,6 +1679,89 @@ describe("Renderer fixed Model request client", () => {
     });
     expect(sendRequest).toHaveBeenNthCalledWith(3, THREAD_OWNERSHIP_LIST_METHOD, {
       threadIds: ["thread-2"],
+    });
+  });
+
+  it("allows every method in GROUPS_RPC_METHODS and turn interruption helpers on Desktop surfaces", async () => {
+    const sendRequest = vi.fn(async () => ({ ok: true }));
+    const client = createRendererModelClient([{ sendRequest }]);
+    if (!client) throw new Error("Synthetic Desktop surface client was not created");
+
+    for (const method of GROUPS_RPC_METHODS) {
+      await expect(
+        client.sendDesktopSurfaceRequest?.(method, {}),
+        `ALLOWED_DESKTOP_SURFACE_METHODS missing ${method}`,
+      ).resolves.toEqual({ ok: true });
+    }
+    for (const method of ["thread/read", "thread/turns/list", "turn/interrupt"]) {
+      await expect(client.sendDesktopSurfaceRequest?.(method, {})).resolves.toEqual({ ok: true });
+    }
+  });
+
+  it("allows Desktop group attachment/file RPCs up to 10 MiB base64 and guards oversized uploads", async () => {
+    const sendRequest = vi
+      .fn()
+      .mockResolvedValueOnce({
+        attachment: {
+          kind: "file",
+          attachmentId: "web-file:abc/demo.bin",
+          name: "demo.bin",
+          path: "/tmp/demo.bin",
+          bytes: 10 * 1024 * 1024,
+        },
+      })
+      .mockResolvedValueOnce({
+        mediaType: "image/png",
+        dataBase64: "AAAA",
+        bytes: 3,
+      })
+      .mockResolvedValueOnce({ opened: true })
+      .mockRejectedValueOnce(Object.assign(new Error("Method not found"), { code: -32601 }));
+    const client = createRendererModelClient([{ sendRequest }]);
+    if (!client) throw new Error("Synthetic Desktop surface client was not created");
+
+    const maxBase64 = "A".repeat(GROUP_ATTACHMENT_RPC_MAX_BASE64_LENGTH);
+    await expect(
+      client.sendDesktopSurfaceRequest?.(GROUPS_UPLOAD_ATTACHMENT_METHOD, {
+        roomId: "11111111-1111-4111-8111-111111111111",
+        name: "demo.bin",
+        dataBase64: maxBase64,
+      }),
+    ).resolves.toMatchObject({ attachment: { name: "demo.bin" } });
+
+    await expect(
+      client.sendDesktopSurfaceRequest?.(GROUPS_UPLOAD_ATTACHMENT_METHOD, {
+        roomId: "11111111-1111-4111-8111-111111111111",
+        name: "too-big.bin",
+        dataBase64: `${maxBase64}AAAA`,
+      }),
+    ).rejects.toThrow(/10 MiB/u);
+    expect(sendRequest).toHaveBeenCalledTimes(1);
+
+    await expect(
+      client.sendDesktopSurfaceRequest?.(GROUPS_READ_ATTACHMENT_IMAGE_METHOD, {
+        roomId: "11111111-1111-4111-8111-111111111111",
+        attachmentId: "web-image:deadbeef.png",
+      }),
+    ).resolves.toMatchObject({ mediaType: "image/png" });
+
+    await expect(
+      client.sendDesktopSurfaceRequest?.(GROUPS_OPEN_LOCAL_FILE_METHOD, {
+        roomId: "11111111-1111-4111-8111-111111111111",
+        path: "/workspace/demo.txt",
+        mode: "reveal",
+      }),
+    ).resolves.toEqual({ opened: true });
+
+    await expect(
+      client.sendDesktopSurfaceRequest?.(GROUPS_OPEN_LOCAL_FILE_METHOD, {
+        roomId: "11111111-1111-4111-8111-111111111111",
+        path: "/workspace/demo.txt",
+        mode: "open",
+      }),
+    ).rejects.toMatchObject({
+      name: "RendererMethodUnavailableError",
+      code: -32601,
     });
   });
 });

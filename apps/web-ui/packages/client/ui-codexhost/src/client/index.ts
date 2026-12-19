@@ -78,6 +78,7 @@ import {
   desktopScreenshotApi,
   handoffApi,
   interruptedTurnResumeApi,
+  messageRewindApi,
   queueMessageEditApi,
   sentMessageEditApi,
   turnDiffsApi,
@@ -360,6 +361,13 @@ const HOST_SETTINGS_PAGES = [
     group: "system",
     icon: "about",
   },
+  {
+    pageId: "sponsor",
+    label: "settings.sponsor",
+    order: 32,
+    group: "system",
+    icon: "sponsor",
+  },
 ] as const;
 
 /**
@@ -495,6 +503,7 @@ export function apply(ctx: ClientContext): void {
   });
   ctx.provide("interruptedTurnResume", interruptedTurnResumeApi);
   ctx.provide("chatMessageEditing", sentMessageEditApi);
+  ctx.provide("chatMessageRewind", messageRewindApi);
   ctx.provide("chatFileMentions", chatFileMentions);
   ctx.provide("queueMessageEditing", queueMessageEditApi);
   ctx.provide("chatTurnDiffs", turnDiffsApi);
@@ -1112,6 +1121,9 @@ export function apply(ctx: ClientContext): void {
           (roomId, threadId) => {
             groupStore.jumpToMemberThread(roomId, threadId);
           },
+          (roomIds) => {
+            groupStore.markGroupRoomsRead(roomIds);
+          },
         ),
       "ui-codexhost: bind group sidebar source",
     );
@@ -1538,6 +1550,8 @@ export function apply(ctx: ClientContext): void {
             searchSessions: searchLocalSessions,
             loadSessionSummary,
             loadMoreSessions,
+            archiveSession: (sessionId, options) =>
+              scope.workspaces.archiveSession(sessionId, options),
           }),
         },
         LazyGroupOverlays,
@@ -1690,7 +1704,12 @@ export function apply(ctx: ClientContext): void {
       PluginsAction,
     ),
   );
+  let openHostSettingsSection: ((id: string) => void) | undefined;
   ctx.inject(["settingsNavigation"], (scope) => {
+    openHostSettingsSection = (id) => scope.settingsNavigation.openSection(id);
+    scope.effect(() => () => {
+      openHostSettingsSection = undefined;
+    });
     scope.slots.inject("settings.launcher", () =>
       scope.slots.register(
         {
@@ -2023,6 +2042,11 @@ export function apply(ctx: ClientContext): void {
             pageId: entry.pageId,
             locale,
             colorScheme,
+            navigateToPage: (targetPageId) => {
+              if (!openHostSettingsSection) return false;
+              openHostSettingsSection(`codexhost-${targetPageId}`);
+              return true;
+            },
           }),
         },
         LazyHostSettingsSection,
@@ -2031,7 +2055,7 @@ export function apply(ctx: ClientContext): void {
   });
 
   for (const [name, roleSize] of [
-    ["sidebar.session.row.identity", 22],
+    ["sidebar.session.row.identity", 18],
     ["workspace.recent.shortcut.identity", 22],
   ] as const) {
     ctx.slots.inject(name, () =>

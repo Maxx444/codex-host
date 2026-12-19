@@ -20,7 +20,7 @@ import {
   type BoundedRestoreMode,
   type ChatReadingState,
 } from "./use-chat-reading.ts";
-import { useChatViewport } from "./use-chat-viewport.ts";
+import { syncFirstVisibleColumnChild, useChatViewport } from "./use-chat-viewport.ts";
 
 /** Maximum pre-submit distance from the floor that still triggers auto-follow on active idle send. */
 export const OWN_INPUT_FOLLOW_THRESHOLD_PX = 300;
@@ -172,9 +172,9 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
       newSubmission &&
       !current.running &&
       current.submissionId !== suppressedSubmissionIdRef.current;
-    const currentMetrics = viewport.readScroll()?.metrics ?? null;
+    const currentMetrics = activeIdleSubmission ? viewport.readScroll()?.metrics : undefined;
     const preSubmitDistance = activeIdleSubmission
-      ? computePreSubmitDistanceFromBottom(baselineMetricsRef.current, currentMetrics)
+      ? computePreSubmitDistanceFromBottom(baselineMetricsRef.current, currentMetrics ?? null)
       : null;
     const shouldFollowOwnInput =
       activeIdleSubmission &&
@@ -208,23 +208,23 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
       }
     };
     if (reading.pending && !shouldFollowOwnInput && !historyPrepended && !tailBatchPrepended) {
-      if (!activeIdleSubmission) recordBaseline(currentMetrics);
+      if (!activeIdleSubmission) recordBaseline();
       return;
     }
     content.current.applied = current;
     if (current.displayReady && !content.current.opened) {
       content.current.opened = true;
       navigation.reset();
-      reading.restore();
+      const landing = reading.restore();
       syncHydrationPriority();
-      recordBaseline();
+      recordBaseline(landing?.metrics ?? null);
       return;
     }
     if (shouldFollowOwnInput) {
       navigation.cancel();
-      reading.followTail();
+      const landing = reading.followTail();
       syncHydrationPriority();
-      recordBaseline();
+      recordBaseline(landing?.metrics ?? null);
       return;
     }
     if (
@@ -235,34 +235,24 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
         tailPrependPreservingRef.current = false;
         viewport.stopPreserving();
       }
-      reading.restore();
+      const landing = reading.restore();
       syncHydrationPriority();
-      navigation.reconcile();
-      recordBaseline();
+      recordBaseline((navigation.reconcile() ?? landing)?.metrics ?? null);
       return;
     }
     if (tailBatchPrepended && reading.followingTail && !viewport.preserving) {
-      reading.followTail();
+      const landing = reading.followTail();
       syncHydrationPriority();
-      recordBaseline();
+      recordBaseline(landing?.metrics ?? null);
       return;
     }
-    if (navigation.contentCommitted(historyPrepended || tailBatchPrepended)) {
-      if (tailBatchPrepended && tailPrependPreservingRef.current && !current.loadingOlder) {
-        tailPrependPreservingRef.current = false;
-        viewport.stopPreserving();
-      }
-      navigation.reconcile();
-      recordBaseline();
-      return;
-    }
+    const preserved = navigation.contentCommitted(historyPrepended || tailBatchPrepended);
     if (tailBatchPrepended && tailPrependPreservingRef.current && !current.loadingOlder) {
       tailPrependPreservingRef.current = false;
       viewport.stopPreserving();
     }
-    if (tailBatchAppended && !historyPrepended && !tailBatchPrepended) {
-      navigation.reconcile();
-      recordBaseline();
+    if (preserved !== null || (tailBatchAppended && !historyPrepended && !tailBatchPrepended)) {
+      recordBaseline((navigation.reconcile() ?? preserved)?.metrics ?? currentMetrics);
       return;
     }
     const tipChanged =
@@ -277,9 +267,11 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
       current.submissionId !== previous.submissionId;
     if (tipChanged && reading.followingTail && current.tailEndIndex === null) {
       navigation.cancel();
-      reading.followTail();
-    } else navigation.reconcile();
-    recordBaseline();
+      const landing = reading.followTail();
+      recordBaseline(landing?.metrics ?? null);
+    } else {
+      recordBaseline(navigation.reconcile()?.metrics ?? currentMetrics);
+    }
   }, [reading, navigation, viewport, recordBaseline]);
 
   useLayoutEffect(() => {
@@ -399,6 +391,11 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
       beforeDetach: () => {
         if (content.current.opened) reading.flushForDetach();
       },
+      tailSettled: (metrics) => {
+        if (!content.current.opened) return;
+        reading.adoptTailFloor(metrics.floor);
+        recordBaseline(metrics);
+      },
     });
     const disconnectReading = reading.connect((sample) => {
       navigation.readerSampled(sample);
@@ -447,7 +444,10 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
       previous.tailStartIndex !== tailStartIndex ||
       previous.tailEndIndex !== tailEndIndex ||
       previous.displayReady !== displayReady;
-    if (layoutChanged) viewport.invalidate();
+    if (layoutChanged) {
+      viewport.invalidate();
+      syncFirstVisibleColumnChild(columnRef.current);
+    }
     processContent();
     if (layoutChanged) reading.refreshActiveTurn();
   }, [

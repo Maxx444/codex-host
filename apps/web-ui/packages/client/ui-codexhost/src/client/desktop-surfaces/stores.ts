@@ -2,7 +2,9 @@
 import { createSnapshotStore, type SnapshotStore } from "@deepseek-ai/dsh-client-store";
 import type {
   AgentRole,
+  HarnessId,
   HarnessPluginDescriptor,
+  HostThreadId,
   RolesCatalogResult,
   RolesLikeResult,
   RolesListResult,
@@ -34,8 +36,19 @@ import {
   setHarnessIconSourceResolver,
   setRoleAvatarUrlResolver,
 } from "@deepseek-ai/dsh-client-ui-primitives";
-import { workspaceTitleOf } from "@deepseek-ai/dsh-util-workspace-path";
-import { setGroupAttachmentsEnabled, setGroupRpcTransport } from "../groups/api.ts";
+import {
+  isAbsoluteWorkspacePath,
+  resolveWorkspacePath,
+  workspaceTitleOf,
+} from "@deepseek-ai/dsh-util-workspace-path";
+import { groupsApi, setGroupAttachmentsEnabled, setGroupRpcTransport } from "../groups/api.ts";
+import { memberRemoteHostIdOf, remoteSessionHostIdOf } from "../groups/derive.ts";
+import { isSafeGroupFilePath, type GroupOpenFileHandler } from "../groups/GroupMessageMarkdown.tsx";
+import type {
+  GroupMemberHandoffSubmitInput,
+  GroupMemberHandoffSubmitResult,
+} from "../groups/GroupMemberHandoffModal.tsx";
+import type { GroupStopMemberTurnInput } from "../groups/GroupChatPage.tsx";
 import { GroupStore } from "../groups/store.ts";
 import { setRoleAvatarUploadEnabled } from "../roles/api.ts";
 import type { RolesPageCatalogState, RolesPageStoreState } from "../roles/RolesPage.tsx";
@@ -62,6 +75,12 @@ export interface DesktopStores {
   likeRoleCatalog(slug: string): Promise<RolesLikeResult>;
   saveRole(input: SaveAgentRoleInput): Promise<AgentRole>;
   deleteRole(slug: string): Promise<void>;
+  loadModelCatalog(): Promise<ModelCatalog>;
+  readonly handoffMember?:
+    ((input: GroupMemberHandoffSubmitInput) => Promise<GroupMemberHandoffSubmitResult>) | undefined;
+  readonly openFile: GroupOpenFileHandler;
+  stopMemberTurn(input: GroupStopMemberTurnInput): Promise<boolean>;
+  setGroupPanelActive(active: boolean): void;
   refreshThreadsAndWorkspaces(): Promise<void>;
   enterInteractiveSurface(): () => void;
   retainHarnessCatalog(): () => void;
@@ -240,7 +259,7 @@ export function createDesktopStores(
   options: { readonly enablePolling: boolean; readonly isGroupPanelActive?: () => boolean },
 ): DesktopStores {
   setGroupRpcTransport((method, args) => adapter.rpc(method, args));
-  setGroupAttachmentsEnabled(false);
+  setGroupAttachmentsEnabled(true);
   setRoleAvatarUploadEnabled(false);
 
   const rawCodexIcon: unknown = __DESKTOP_CODEX_ICON_DATA_URL__;
@@ -314,6 +333,7 @@ export function createDesktopStores(
     error: null,
   });
 
+  let groupPanelActive = options.isGroupPanelActive?.() ?? false;
   const groupStore = new GroupStore({
     selectGroupPanel: () => {
       const activeId = groupStore.store.getSnapshot().activeRoomId;
@@ -345,12 +365,17 @@ export function createDesktopStores(
         });
       });
     },
-    isGroupPanelActive: () => options.isGroupPanelActive?.() ?? true,
+    isGroupPanelActive: () => groupPanelActive,
     markMemberSessionsRead: () => undefined,
     onShowInSidebarChange: (visible) => {
       void adapter.setShowGroupsInSidebar?.(visible).catch(() => undefined);
     },
   });
+  const setGroupPanelActive = (active: boolean): void => {
+    if (groupPanelActive === active) return;
+    groupPanelActive = active;
+    groupStore.handleGroupPanelActive(active);
+  };
   if (typeof adapter.showGroupsInSidebar === "boolean") {
     groupStore.setShowInSidebar(adapter.showGroupsInSidebar, { fromSync: true });
   }
@@ -643,6 +668,204 @@ export function createDesktopStores(
     };
   };
 
+  const loadModelCatalog = async (): Promise<ModelCatalog> => {
+    if (disposed) throw new Error("Desktop stores are disposed");
+    const release = retainHarnessCatalog();
+    const initial = harnessCatalog.getSnapshot();
+    if (initial.status === "ready" && initial.value !== null) {
+      release();
+      return initial.value;
+    }
+    if (initial.status === "error") {
+      refreshHarnessCatalogSubscription();
+    }
+    return new Promise<ModelCatalog>((resolve, reject) => {
+      let settled = false;
+      let unsubscribe: (() => void) | undefined;
+      const finish = (cb: () => void): void => {
+        if (settled) return;
+        settled = true;
+        unsubscribe?.();
+        release();
+        cb();
+      };
+      const check = (): void => {
+        if (disposed) {
+          finish(() => reject(new Error("Desktop stores are disposed")));
+          return;
+        }
+        const current = harnessCatalog.getSnapshot();
+        if (current.status === "ready" && current.value !== null) {
+          finish(() => resolve(current.value!));
+        } else if (current.status === "error") {
+          finish(() => reject(new Error(current.error ?? "Could not load model catalog")));
+        }
+      };
+      unsubscribe = harnessCatalog.subscribe(check);
+      check();
+    });
+  };
+
+  const handoffMember: DesktopStores["handoffMember"] =
+    adapter.handoffThread === undefined
+      ? undefined
+      : async ({ roomId, member, targetHarnessId, targetModel, targetThinkingOptionId }) => {
+          const result = await adapter.handoffThread!({
+            sourceThreadId: member.threadId as HostThreadId,
+            targetHarnessId: targetHarnessId as HarnessId,
+            ...(targetModel === undefined ? {} : { targetModel }),
+            ...(targetThinkingOptionId === undefined ? {} : { targetThinkingOptionId }),
+            rebindGroupMembers: true,
+            expectedGroupMember: {
+              roomId,
+              memberId: member.memberId,
+            },
+          });
+          groupStore.handleThreadHandoff(
+            member.threadId,
+            result.threadId,
+            result.reboundGroups,
+            result.handoff.targetHarnessId,
+          );
+          void refreshThreadsAndWorkspaces().catch(() => undefined);
+          const rebound = Boolean(
+            result.reboundGroups?.some(
+              (entry) => entry.roomId === roomId && entry.memberId === member.memberId,
+            ),
+          );
+          const matchingFailure =
+            result.groupRebindFailures?.find(
+              (failure) => failure.roomId === roomId && failure.memberId === member.memberId,
+            ) ??
+            result.groupRebindFailures?.find((failure) => failure.roomId === roomId) ??
+            result.groupRebindFailures?.[0];
+          if (rebound && result.groupRebindFailures && result.groupRebindFailures.length > 0) {
+            const otherFailures = result.groupRebindFailures.filter(
+              (failure) => !(failure.roomId === roomId && failure.memberId === member.memberId),
+            );
+            if (otherFailures.length > 0) {
+              const detail = otherFailures
+                .map((failure) =>
+                  failure.roomTitle ? `${failure.roomTitle}: ${failure.message}` : failure.message,
+                )
+                .join("; ");
+              const noticeText = adapter.locale.trim().toLowerCase().startsWith("zh")
+                ? `当前群席位已切换，但其他绑定该会话的群聊未能自动更新：${detail}`
+                : `Updated this group seat, but other Group Chats bound to this session could not be updated automatically: ${detail}`;
+              groupStore.showNotice(noticeText);
+            }
+          }
+          return {
+            targetSessionId: result.threadId,
+            rebound,
+            ...(matchingFailure !== undefined ? { rebindError: matchingFailure.message } : {}),
+          };
+        };
+
+  const findActiveTurnId = (turns: unknown): string | undefined => {
+    if (!Array.isArray(turns)) return undefined;
+    for (let index = turns.length - 1; index >= 0; index -= 1) {
+      const turn = turns[index];
+      if (!turn || typeof turn !== "object") continue;
+      const record = turn as Record<string, unknown>;
+      const id = typeof record.id === "string" && record.id.length > 0 ? record.id : undefined;
+      const status = typeof record.status === "string" ? record.status : undefined;
+      if (id !== undefined && (status === "inProgress" || status === "running")) {
+        return id;
+      }
+    }
+    return undefined;
+  };
+
+  const resolveActiveTurnId = async (
+    threadId: string,
+    expectedTurnId?: string,
+  ): Promise<string | undefined> => {
+    if (expectedTurnId !== undefined && expectedTurnId.trim().length > 0) {
+      return expectedTurnId;
+    }
+    try {
+      const readResult = await adapter.rpc<{ thread?: { turns?: unknown } }>("thread/read", {
+        threadId,
+        includeTurns: true,
+      });
+      const turnId = findActiveTurnId(readResult?.thread?.turns);
+      if (turnId !== undefined) return turnId;
+    } catch {
+      // Paginated external Threads require `thread/turns/list` instead of `thread/read`.
+    }
+    try {
+      const listResult = await adapter.rpc<{ data?: unknown; turns?: unknown }>(
+        "thread/turns/list",
+        { threadId, limit: 1 },
+      );
+      return findActiveTurnId(listResult?.data ?? listResult?.turns);
+    } catch {
+      return undefined;
+    }
+  };
+
+  const stopMemberTurn = async ({
+    threadId,
+    expectedTurnId,
+  }: GroupStopMemberTurnInput): Promise<boolean> => {
+    if (disposed) return false;
+    const turnId = await resolveActiveTurnId(threadId, expectedTurnId);
+    if (turnId === undefined) return false;
+    try {
+      await adapter.rpc("turn/interrupt", { threadId, turnId });
+      void refreshThreadsAndWorkspaces().catch(() => undefined);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const openFile: GroupOpenFileHandler = async (rawPath, openOptions) => {
+    if (disposed) throw new Error("Desktop stores are disposed");
+    if (!isSafeGroupFilePath(rawPath)) {
+      throw new Error("Unsupported file path.");
+    }
+    const snap = groupStore.store.getSnapshot();
+    const room = snap.rooms.find((r) => r.roomId === snap.activeRoomId);
+    if (room === undefined) {
+      throw new Error("No active Group Chat room.");
+    }
+    if (room.remote !== undefined) {
+      throw new Error("Opening Host files requires a local room.");
+    }
+    if (openOptions?.threadId !== undefined) {
+      if (remoteSessionHostIdOf(openOptions.threadId) !== undefined) {
+        throw new Error("Opening Host files requires a local member.");
+      }
+      const member = room.members.find((m) => m.threadId === openOptions.threadId);
+      if (member !== undefined && memberRemoteHostIdOf(member, room) !== undefined) {
+        throw new Error("Opening Host files requires a local member.");
+      }
+    }
+    const sessionCwd =
+      openOptions?.threadId !== undefined
+        ? sessionsList.getSnapshot().byId[openOptions.threadId]?.cwd
+        : undefined;
+    const effectiveCwd = openOptions?.cwd ?? sessionCwd ?? room.defaultCwd;
+    const absolutePath = resolveWorkspacePath(effectiveCwd, rawPath);
+    if (!isSafeGroupFilePath(absolutePath) || !isAbsoluteWorkspacePath(absolutePath)) {
+      throw new Error("Unsupported file path.");
+    }
+    const line =
+      openOptions?.line !== undefined &&
+      Number.isSafeInteger(openOptions.line) &&
+      openOptions.line > 0
+        ? openOptions.line
+        : undefined;
+    await groupsApi.openLocalFile({
+      roomId: room.roomId,
+      path: absolutePath,
+      mode: openOptions?.reveal === true ? "reveal" : "open",
+      ...(line !== undefined ? { line } : {}),
+    });
+  };
+
   void loadRoles().catch(() => undefined);
   reschedulePoll();
 
@@ -659,6 +882,11 @@ export function createDesktopStores(
     likeRoleCatalog,
     saveRole,
     deleteRole,
+    loadModelCatalog,
+    ...(handoffMember !== undefined ? { handoffMember } : {}),
+    openFile,
+    stopMemberTurn,
+    setGroupPanelActive,
     refreshThreadsAndWorkspaces,
     enterInteractiveSurface,
     retainHarnessCatalog,

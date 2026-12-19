@@ -5,7 +5,7 @@ import type { ChatNode } from "../contract/chat-nodes.ts";
 import type { ChatViewSlotProps } from "../contract/slots.ts";
 import type { TurnRailItem } from "./turn-rail-items.ts";
 import type { ChatReading, ReadingSample } from "./use-chat-reading.ts";
-import type { ChatViewport } from "./use-chat-viewport.ts";
+import type { ChatViewport, ViewportLanding } from "./use-chat-viewport.ts";
 
 /** History availability and loading operations for the committed Chat window. */
 export interface ChatNavigationInput extends Pick<ChatViewSlotProps, "loadOlder" | "loadThrough"> {
@@ -25,11 +25,14 @@ interface TurnJump {
   repageHead: ChatNavigationInput["firstSeq"];
 }
 
+const PREPEND_COOLDOWN_MS = 300;
+
 /** Owns one replaceable turn jump and the anchor retained while history loads. */
 export class ChatNavigation {
   private jump: TurnJump | null = null;
   private settleFrame: number | null = null;
   private prependCooldownFrame: number | null = null;
+  private prependCooldownUntil = 0;
   private requestedHead: ChatNavigationInput["firstSeq"] | undefined;
 
   constructor(
@@ -106,7 +109,7 @@ export class ChatNavigation {
   readonly autoLoadEarlier = (): void => {
     if (
       this.jump !== null ||
-      this.prependCooldownFrame !== null ||
+      this.isPrependCooldownActive() ||
       this.input.olderFailed ||
       this.requestedHead === this.input.firstSeq
     )
@@ -146,19 +149,19 @@ export class ChatNavigation {
   /**
    * Preserve one paging anchor after a commit or a later size change, regardless of head identity.
    * @param historyPrepended - true when older history rows were just prepended above the current window.
-   * @returns whether the retained anchor handled the layout change.
+   * @returns the resulting landing, or null if no anchor handled the layout change.
    */
-  contentCommitted(historyPrepended = false): boolean {
-    if (!this.viewport.preserving) return false;
-    if (this.reading.pending && !historyPrepended) return false;
-    if (this.landJump(false)) return true;
+  contentCommitted(historyPrepended = false): ViewportLanding | null {
+    if (!this.viewport.preserving) return null;
+    if (this.reading.pending && !historyPrepended) return null;
+    const jump = this.landJump(false);
+    if (jump !== null) return jump;
     const landing = this.viewport.preserve(historyPrepended);
-    if (landing === null) return false;
+    if (landing === null) return null;
     if (historyPrepended) this.startPrependCooldown();
-    if (!historyPrepended || !this.reading.pending) {
-      this.reading.preservePosition(landing);
-    }
-    return true;
+    this.reading.preservePosition(landing);
+    if (this.reading.followingTail) this.viewport.stopPreserving();
+    return landing;
   }
 
   /** Retarget a still-loading page only after inner or outer reader scrolling ends. */
@@ -174,46 +177,44 @@ export class ChatNavigation {
   }
 
   /** Land, retry, or complete the current jump against the committed window. */
-  reconcile(): void {
+  reconcile(): ViewportLanding | null {
     const jump = this.jump;
-    if (!this.input.historyReady || jump === null || this.reading.pending) return;
+    if (!this.input.historyReady || jump === null || this.reading.pending) return null;
     if (jump.phase === "loading") {
-      if (jump.landing === "pending") this.landJump(false);
-      return;
+      return jump.landing === "pending" ? this.landJump(false) : null;
     }
-    if (this.input.loadingOlder) return;
-    if (this.landJump(true)) return;
+    if (this.input.loadingOlder) return null;
+    if (jump.landing === "interrupted") {
+      this.cancel();
+      return null;
+    }
+    const landing = this.landJump(true);
+    if (landing !== null) return landing;
     const uncovered = this.input.firstSeq === null || this.input.firstSeq > jump.seq;
     if (uncovered && this.input.hasMore && jump.repageHead !== this.input.firstSeq) {
       jump.repageHead = this.input.firstSeq;
       this.viewport.beginPreserving();
       this.request(jump);
-      return;
+      return null;
     }
     const fallback = this.viewport.scrollToTurnAtOrAfter(jump.turn);
     this.cancel();
     if (fallback !== null) this.reading.acceptNavigation(fallback);
+    return fallback;
   }
 
-  private landJump(settle: boolean): boolean {
+  private landJump(settle: boolean): ViewportLanding | null {
     const jump = this.jump;
-    if (jump === null) return false;
-    if (jump.landing === "interrupted") {
-      if (settle) {
-        this.cancel();
-        return true;
-      }
-      return false;
-    }
+    if (jump === null || jump.landing === "interrupted") return null;
     const landing = this.viewport.scrollToTurn(jump.turn);
-    if (landing === null) return false;
+    if (landing === null) return null;
     this.reading.acceptNavigation(landing);
     if (settle) this.cancel();
     else {
       this.viewport.beginPreserving(landing.position);
       jump.landing = "landed";
     }
-    return true;
+    return landing;
   }
 
   private request(jump: TurnJump): void {
@@ -238,8 +239,17 @@ export class ChatNavigation {
     this.settleFrame = null;
   }
 
+  private now(): number {
+    return typeof performance !== "undefined" ? performance.now() : Date.now();
+  }
+
+  private isPrependCooldownActive(): boolean {
+    return this.prependCooldownFrame !== null || this.now() < this.prependCooldownUntil;
+  }
+
   private startPrependCooldown(): void {
     this.cancelPrependCooldown();
+    this.prependCooldownUntil = this.now() + PREPEND_COOLDOWN_MS;
     if (typeof requestAnimationFrame !== "function") return;
     this.prependCooldownFrame = requestAnimationFrame(() => {
       this.prependCooldownFrame = requestAnimationFrame(() => {
@@ -252,6 +262,7 @@ export class ChatNavigation {
     if (this.prependCooldownFrame !== null && typeof cancelAnimationFrame === "function")
       cancelAnimationFrame(this.prependCooldownFrame);
     this.prependCooldownFrame = null;
+    this.prependCooldownUntil = 0;
   }
 }
 
