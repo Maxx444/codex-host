@@ -8,13 +8,10 @@ describe("native application artwork", () => {
   it("uses the multi-size launcher icon as its source", () => {
     expect(iconDimensions(readIcon())).toEqual([
       { width: 16, height: 16 },
-      { width: 20, height: 20 },
       { width: 24, height: 24 },
       { width: 32, height: 32 },
-      { width: 40, height: 40 },
       { width: 48, height: 48 },
       { width: 64, height: 64 },
-      { width: 96, height: 96 },
       { width: 128, height: 128 },
       { width: 256, height: 256 },
     ]);
@@ -33,7 +30,7 @@ describe("native application artwork", () => {
       expect(offset + length).toBeLessThanOrEqual(icon.length);
       return { image: icon.subarray(offset, offset + length), width, height };
     });
-    for (const { image, width, height } of [{ image: png, width: 1220, height: 1220 }, ...frames]) {
+    for (const { image, width, height } of [{ image: png, width: 1024, height: 1024 }, ...frames]) {
       expect(image.subarray(0, 8)).toEqual(signature);
       expect(image.readUInt32BE(16)).toBe(width);
       expect(image.readUInt32BE(20)).toBe(height);
