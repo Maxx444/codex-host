@@ -27,6 +27,7 @@ import {
   type HarnessCommandInvocation,
   type HarnessError,
   type HarnessInspection,
+  type InspectHarnessAccountInput,
   type HarnessModelRef,
   type HarnessOutput,
   type HarnessResult,
@@ -141,7 +142,8 @@ import {
   stateForGrokModel,
   type GrokModelState,
 } from "./grok-models.js";
-import { fetchGrokAccount, fetchGrokCredits, type GrokCreditsSnapshot } from "./grok-credits.js";
+import { type GrokCreditsSnapshot } from "./grok-credits.js";
+import { GrokQuota } from "./grok-quota.js";
 import { GrokAuthCapability } from "./auth.js";
 import { resolveGrokExecutable } from "./command.js";
 import type { HarnessAccountSnapshot } from "@codexhost/shared-contracts";
@@ -177,6 +179,7 @@ export interface GrokAdapterDependencies {
   fetchAccount?(input: {
     environment?: NodeJS.ProcessEnv;
     signal?: AbortSignal;
+    allowCredentialRefresh?: boolean;
   }): Promise<HarnessAccountSnapshot | null>;
 }
 
@@ -361,7 +364,7 @@ class GrokHarnessSession implements HarnessSession {
   readonly #sessionDirectory: string;
   readonly #modelState: GrokModelState;
   readonly #onClosed: () => void;
-  readonly #refreshCredits: () => Promise<unknown>;
+  readonly #refreshCredits: () => Promise<boolean>;
   readonly #randomUUID: () => string;
   readonly #snapshot: HostThreadSnapshot;
   readonly #toolOutputLimit: number;
@@ -388,7 +391,7 @@ class GrokHarnessSession implements HarnessSession {
       initialPermissionModeId: HarnessPermissionModeId;
       knownTurnRefs?: NativeTurnRef[];
       randomUUID: () => string;
-      refreshCredits: () => Promise<unknown>;
+      refreshCredits: () => Promise<boolean>;
       sessionDirectory: string;
       toolOutputLimit: number;
     },
@@ -777,6 +780,10 @@ class GrokHarnessSession implements HarnessSession {
 
   get hasActiveTurn(): boolean {
     return this.#active !== null;
+  }
+
+  notifyCreditsChanged(): void {
+    if (this.#phase === "open") this.#event({ type: "session.accountCredits.changed" });
   }
 
   close(): Promise<void> {
@@ -1481,8 +1488,12 @@ class GrokHarnessSession implements HarnessSession {
       });
     }
     const usage = sessionUsageFromHistory(history);
-    await this.#refreshCredits().catch(() => undefined);
     this.#finish(active, checkpoint ? { ...outcome, checkpoint } : outcome, usage, nativeTurnRef);
+    void this.#refreshCredits()
+      .then((changed) => {
+        if (changed) this.notifyCreditsChanged();
+      })
+      .catch(() => undefined);
   }
 
   #finish(
@@ -1646,9 +1657,8 @@ export class GrokAdapter implements HarnessAdapter {
   readonly #closeTimeoutMs: number;
   readonly #dependencies: GrokAdapterDependencies;
   readonly #environment: NodeJS.ProcessEnv | undefined;
-  readonly #fetchCredits: (input: {
-    environment?: NodeJS.ProcessEnv;
-  }) => Promise<GrokCreditsSnapshot | null>;
+  readonly #quotaCommand: string | undefined;
+  readonly #quota: GrokQuota;
   readonly #inspectionCache = new Map<
     string,
     { inspection: Extract<HarnessInspection, { status: "ready" }>; expiresAt: number }
@@ -1656,14 +1666,12 @@ export class GrokAdapter implements HarnessAdapter {
   readonly #sessions = new Set<GrokHarnessSession>();
   readonly #toolOutputLimit: number;
   #closePromise: Promise<void> | null = null;
-  #credits: GrokCreditsSnapshot | null = null;
-  #creditsRefresh: Promise<GrokCreditsSnapshot | null> | null = null;
-  #creditsGeneration = 0;
   readonly #accountAbort = new AbortController();
 
   constructor(options: GrokAdapterOptions = {}, dependencies?: GrokAdapterDependencies) {
     this.#closeTimeoutMs = options.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS;
     this.#environment = options.environment;
+    this.#quotaCommand = options.command;
     this.sessionImport = new GrokSessionImport(options.environment);
     this.usageStatistics = createGrokUsageStatistics(options.environment ?? process.env);
     this.#toolOutputLimit = options.toolOutputLimit ?? DEFAULT_GROK_TOOL_OUTPUT_LIMIT;
@@ -1672,16 +1680,17 @@ export class GrokAdapter implements HarnessAdapter {
       createTransport: (transportOptions) =>
         new GrokAcpTransport({ ...options, ...transportOptions }),
     };
-    this.#fetchCredits =
-      this.#dependencies.fetchCredits ??
-      ((input) =>
-        fetchGrokCredits(
-          input.environment
-            ? { environment: input.environment }
-            : this.#environment
-              ? { environment: this.#environment }
-              : {},
-        ));
+    this.#quota = new GrokQuota({
+      closed: () => this.#closePromise !== null,
+      environment: () => this.#environment,
+      command: () => this.#quotaCommand,
+      signal: () => this.#accountAbort.signal,
+      effectiveEnvironment: () => this.#effectiveEnvironment(),
+      ...(this.#dependencies.fetchAccount ? { fetchAccount: this.#dependencies.fetchAccount } : {}),
+      ...(this.#dependencies.fetchCredits ? { fetchCredits: this.#dependencies.fetchCredits } : {}),
+      sessions: () => this.#sessions,
+      hasSessions: () => this.#sessions.size > 0,
+    });
     this.#authCapability = new GrokAuthCapability({
       environment: () => ({ ...process.env, ...this.#environment }),
       ...(options.authSlotsDir ? { authSlotsDir: options.authSlotsDir } : {}),
@@ -1730,60 +1739,29 @@ export class GrokAdapter implements HarnessAdapter {
   }
 
   #invalidateAfterAuthMutation(): void {
-    this.#credits = null;
-    this.#creditsRefresh = null;
-    this.#creditsGeneration++;
+    this.#quota.invalidate();
     this.#inspectionCache.clear();
     this.#inspectionGeneration++;
   }
 
-  async inspectAccount(): Promise<HarnessAccountSnapshot | null> {
-    if (this.#closePromise) return null;
-    const effectiveEnv = await this.#effectiveEnvironment();
-    const account = await (this.#dependencies.fetchAccount ?? fetchGrokAccount)({
-      ...(effectiveEnv ? { environment: effectiveEnv } : {}),
-      signal: this.#accountAbort.signal,
-    });
-    // The account overview reports the shared plan cap. Product breakdowns
-    // remain available through credits(), not a Renderer Harness-ID filter.
-    if (!account?.credits) return account;
-    const credits = { ...account.credits };
-    delete credits.productUsage;
-    return { ...account, credits };
+  accountCacheVersion(): string | null {
+    return this.#quota.accountCacheVersion();
+  }
+
+  inspectAccount(input?: InspectHarnessAccountInput): Promise<HarnessAccountSnapshot | null> {
+    return this.#quota.inspectAccount(input);
   }
 
   credits(): GrokCreditsSnapshot | null {
-    return this.#credits;
+    return this.#quota.credits();
   }
 
   refreshCredits(): Promise<GrokCreditsSnapshot | null> {
-    if (this.#closePromise) return Promise.resolve(this.#credits);
-    if (this.#creditsRefresh) return this.#creditsRefresh;
-    const task = this.#loadCredits().finally(() => {
-      if (this.#creditsRefresh === task) {
-        this.#creditsRefresh = null;
-      }
-    });
-    this.#creditsRefresh = task;
-    return task;
+    return this.#quota.refreshCredits();
   }
 
   #scheduleCreditsRefresh(): void {
     void this.refreshCredits();
-  }
-
-  async #loadCredits(): Promise<GrokCreditsSnapshot | null> {
-    const generation = this.#creditsGeneration;
-    try {
-      const effectiveEnv = await this.#effectiveEnvironment();
-      const snapshot = await this.#fetchCredits(effectiveEnv ? { environment: effectiveEnv } : {});
-      if (snapshot && generation === this.#creditsGeneration && !this.#closePromise) {
-        this.#credits = snapshot;
-      }
-    } catch {
-      // Credits are optional account telemetry; keep the last good snapshot.
-    }
-    return this.#credits;
   }
 
   #inspectionGeneration = 0;
@@ -2129,7 +2107,7 @@ export class GrokAdapter implements HarnessAdapter {
             ? { knownTurnRefs: input.knownTurnRefs }
             : {}),
           randomUUID: this.#dependencies.randomUUID,
-          refreshCredits: () => this.refreshCredits(),
+          refreshCredits: () => this.#quota.refreshTurnCredits(),
           sessionDirectory,
           toolOutputLimit: this.#toolOutputLimit,
         },
@@ -2137,6 +2115,7 @@ export class GrokAdapter implements HarnessAdapter {
       session = openedSession;
       this.#sessions.add(openedSession);
       this.#scheduleCreditsRefresh();
+      this.#quota.watch();
       return { ok: true, value: openedSession };
     } catch (error) {
       await transport.close().catch(() => undefined);
@@ -2147,9 +2126,7 @@ export class GrokAdapter implements HarnessAdapter {
   close(): Promise<void> {
     if (!this.#closePromise) {
       this.#accountAbort.abort();
-      this.#credits = null;
-      this.#creditsRefresh = null;
-      this.#creditsGeneration++;
+      this.#quota.invalidate();
       this.#inspectionCache.clear();
       this.#inspectionGeneration++;
       this.#closePromise = Promise.all([

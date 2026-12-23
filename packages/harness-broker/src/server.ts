@@ -9,6 +9,7 @@ import type {
   HarnessError,
   HarnessOutput,
   HarnessSession,
+  InspectHarnessAccountInput,
   OpenSessionInput,
 } from "@codexhost/harness-adapter";
 
@@ -667,6 +668,18 @@ export async function startHarnessBrokerServer(input: {
       return record;
     };
 
+    const accountInspectInput = (params: unknown): InspectHarnessAccountInput | undefined => {
+      const parsed = harnessAccountListParamsSchema.parse(params);
+      if (parsed.refresh === undefined && parsed.allowCredentialRefresh === undefined)
+        return undefined;
+      return {
+        ...(parsed.refresh === undefined ? {} : { refresh: parsed.refresh }),
+        ...(parsed.allowCredentialRefresh === undefined
+          ? {}
+          : { allowCredentialRefresh: parsed.allowCredentialRefresh }),
+      };
+    };
+
     const handleRequest = async (request: HarnessBrokerRequest): Promise<unknown> => {
       if (closed || state.closed) throw new Error("Harness broker connection is closed");
       if (request.method === "adapter.open") retireWhenIdle = false;
@@ -680,25 +693,28 @@ export async function startHarnessBrokerServer(input: {
         if (value != null && !credits) throw new Error("Invalid account credits snapshot");
         return credits;
       }
+      if (request.method === "adapter.accountCacheVersion") {
+        const version = await input.adapter.accountCacheVersion?.();
+        return typeof version === "string" || version === null ? version : null;
+      }
       if (request.method === "adapter.inspectAccount") {
-        const { refresh } = harnessAccountListParamsSchema.parse(request.params);
-        const account =
-          refresh === undefined
-            ? await input.adapter.inspectAccount?.()
-            : await input.adapter.inspectAccount?.({ refresh });
+        const accountInput = accountInspectInput(request.params);
+        const account = accountInput
+          ? await input.adapter.inspectAccount?.(accountInput)
+          : await input.adapter.inspectAccount?.();
         return harnessAccountSnapshotSchema.nullable().parse(account ?? null);
       }
       if (request.method === "adapter.inspectAccounts") {
-        const { refresh } = harnessAccountListParamsSchema.parse(request.params);
+        const accountInput = accountInspectInput(request.params);
         const raw = input.adapter.inspectAccounts
-          ? refresh === undefined
-            ? await input.adapter.inspectAccounts()
-            : await input.adapter.inspectAccounts({ refresh })
+          ? accountInput
+            ? await input.adapter.inspectAccounts(accountInput)
+            : await input.adapter.inspectAccounts()
           : input.adapter.inspectAccount
             ? [
-                refresh === undefined
-                  ? await input.adapter.inspectAccount()
-                  : await input.adapter.inspectAccount({ refresh }),
+                accountInput
+                  ? await input.adapter.inspectAccount(accountInput)
+                  : await input.adapter.inspectAccount(),
               ].filter((entry): entry is NonNullable<typeof entry> => entry != null)
             : [];
         return raw

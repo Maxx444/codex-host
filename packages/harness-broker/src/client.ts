@@ -599,6 +599,7 @@ class BrokeredHarnessSession implements HarnessSession {
     readonly openInput: OpenSessionInput,
     readonly reconnect: () => Promise<BrokerConnection>,
     readonly onClose: () => void,
+    readonly refreshAccountCredits?: () => Promise<unknown>,
   ) {
     this.harnessId = harnessId;
     if (metadata.initialState.nativeRef && metadata.initialState.nativeRef.harnessId !== harnessId)
@@ -674,7 +675,20 @@ class BrokeredHarnessSession implements HarnessSession {
     ) {
       this.#faulted = true;
     }
+    if (value.kind === "event" && value.event.type === "session.accountCredits.changed") {
+      void this.#refreshCreditsBeforeEmit(value);
+      return;
+    }
     this.#channel.emit(value);
+  }
+
+  async #refreshCreditsBeforeEmit(value: HarnessOutput): Promise<void> {
+    try {
+      await this.refreshAccountCredits?.();
+    } catch {
+      // The Host still needs the change event if the follow-up read fails.
+    }
+    if (!this.#closed) this.#channel.emit(value);
   }
 
   connectionFault(error: Error): void {
@@ -1094,6 +1108,16 @@ export class BrokeredHarnessAdapter implements HarnessAdapter {
     return this.#credits;
   }
 
+  async accountCacheVersion(): Promise<string | null> {
+    if (this.#closed) return null;
+    try {
+      const value = await this.#request("adapter.accountCacheVersion", {}, true);
+      return typeof value === "string" || value === null ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
   async inspectAccount(
     input: InspectHarnessAccountInput = {},
   ): Promise<HarnessAccountSnapshot | null> {
@@ -1210,6 +1234,7 @@ export class BrokeredHarnessAdapter implements HarnessAdapter {
         () => {
           this.#sessions.delete(session);
         },
+        () => this.refreshCredits?.() ?? Promise.resolve(null),
       );
       this.#sessions.add(session);
       return { ok: true, value: session };

@@ -3,6 +3,7 @@ import { sessionExecuteParamsSchema } from "./validation.js";
 
 type Order =
   | "auth"
+  | "account"
   | "turn.cancel"
   | "interaction.respond"
   | "serial"
@@ -11,6 +12,13 @@ type Order =
 export function brokerRequestOrder(method: HarnessBrokerMethod, params: unknown): Order {
   if (method === "adapter.auth.handle" || method === "adapter.auth.preflightMutation")
     return "auth";
+  if (
+    method === "adapter.inspectAccount" ||
+    method === "adapter.inspectAccounts" ||
+    method === "adapter.credits" ||
+    method === "adapter.accountCacheVersion"
+  )
+    return "account";
   if (method === "session.execute") {
     const parsed = sessionExecuteParamsSchema.safeParse(params);
     if (!parsed.success) return "serial";
@@ -38,6 +46,7 @@ export function brokerRequestOrder(method: HarnessBrokerMethod, params: unknown)
  * behind it wait on their own Session so unrelated Sessions can keep making progress. */
 export class BrokerRequestQueue {
   #tail: Promise<void> = Promise.resolve();
+  #accountTail: Promise<void> = Promise.resolve();
   readonly #receipts = new Map<string, Promise<void>>();
 
   readonly #active = { "turn.cancel": 0, "interaction.respond": 0 };
@@ -63,12 +72,18 @@ export class BrokerRequestQueue {
       }
     }
     const sessionId =
-      order !== "serial" && (order.confirmation || this.#receipts.has(order.sessionId))
+      order !== "serial" &&
+      order !== "account" &&
+      (order.confirmation || this.#receipts.has(order.sessionId))
         ? order.sessionId
         : undefined;
-    const previous = (sessionId && this.#receipts.get(sessionId)) || this.#tail;
+    const previous =
+      order === "account"
+        ? this.#accountTail
+        : (sessionId && this.#receipts.get(sessionId)) || this.#tail;
     const next = Promise.withResolvers<void>();
-    if (sessionId) this.#receipts.set(sessionId, next.promise);
+    if (order === "account") this.#accountTail = next.promise;
+    else if (sessionId) this.#receipts.set(sessionId, next.promise);
     else this.#tail = next.promise;
     try {
       await previous;
