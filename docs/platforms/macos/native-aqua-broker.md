@@ -112,7 +112,10 @@ retain the target Host and do not copy Transcripts to the Desktop machine.
 
 Composer account limits use `adapter.credits` to read the native Adapter's existing
 quota snapshot. The broker client caches it for the Host's synchronous `credits()`
-read and coalesces concurrent refreshes. This forwards Claude Code's native 5-hour
+read and coalesces concurrent refreshes. A `session.accountCredits.changed` event
+refreshes that cache before the Host is notified. `adapter.accountCacheVersion`
+forwards the native login version so the Host account cache can drop a snapshot
+after an external CLI login change. This forwards Claude Code's native 5-hour
 and 7-day windows without a separate account query or Model Turn. Missing quota
 stays absent; failed reads keep the last valid snapshot. The Renderer and local
 Claude Code quota path are unchanged.

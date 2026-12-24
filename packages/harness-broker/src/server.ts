@@ -680,6 +680,10 @@ export async function startHarnessBrokerServer(input: {
     const handleRequest = async (request: HarnessBrokerRequest): Promise<unknown> => {
       if (closed || state.closed) throw new Error("Harness broker connection is closed");
       if (request.method === "adapter.open") retireWhenIdle = false;
+      if (request.method === "adapter.accountCacheVersion") {
+        const version = await input.adapter.accountCacheVersion?.();
+        return typeof version === "string" || version === null ? version : null;
+      }
       if (request.method === "adapter.credits") {
         const { refresh } = harnessAccountListParamsSchema.parse(request.params);
         const value =

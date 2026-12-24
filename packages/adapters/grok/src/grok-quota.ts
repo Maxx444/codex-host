@@ -6,6 +6,7 @@ import {
   authVersion,
   fetchGrokAccount,
   resolveGrokHome,
+  USAGE_TIMEOUT_MS,
   type GrokCreditsSnapshot,
   type UnifiedQuotaCache,
 } from "./grok-credits.js";
@@ -129,7 +130,20 @@ export class GrokQuotaController {
     const before = cache.entry?.snapshot ?? null;
     await this.refreshCredits();
     // A newer account inspection can supersede this refresh and commit after it.
-    while (cache === this.#unifiedQuota && cache.refresh) await cache.refresh;
+    const refresh = cache.refresh;
+    if (refresh) {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          refresh,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, USAGE_TIMEOUT_MS);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
     return cache === this.#unifiedQuota && this.credits() !== before;
   }
 

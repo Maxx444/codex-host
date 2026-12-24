@@ -864,7 +864,7 @@ export interface HarnessAdapter {
   inspectAccount?(input?: InspectHarnessAccountInput): Promise<HarnessAccountSnapshot | null>;
   /** Optional opaque local version for native login changes outside Host auth operations.
    * Never return credentials. The Host compares it only in memory. */
-  accountCacheVersion?(): string | null;
+  accountCacheVersion?(): string | null | Promise<string | null>;
   /** Optional account-wide telemetry cache, not historical Thread billing attribution.
    * Read synchronously without I/O; null means no reliable cached quota. Native
    * authentication, freshness and invalidation remain Adapter-owned.

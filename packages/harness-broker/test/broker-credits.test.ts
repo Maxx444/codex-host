@@ -134,6 +134,39 @@ it("forwards native 5-hour and 7-day credits into the synchronous Host-facing ca
   expect(native.sessions).toHaveLength(0);
 });
 
+it("forwards the native login version used by the Host account cache", async () => {
+  const { adapter, native } = await fixture();
+  let version = "login-1";
+  Object.assign(native, { accountCacheVersion: () => version });
+  await expect(adapter.accountCacheVersion?.()).resolves.toBe("login-1");
+  version = "login-2";
+  await expect(adapter.accountCacheVersion?.()).resolves.toBe("login-2");
+});
+
+it("refreshes the Host-facing credits cache before delivering a quota change", async () => {
+  const { adapter, client, credits, native } = await fixture();
+  credits.mockReturnValue(snapshot);
+  await client.refreshCredits();
+  const opened = await adapter.open({ kind: "create", cwd: os.tmpdir() });
+  expect(opened.ok).toBe(true);
+  if (!opened.ok) throw new Error(opened.error.message);
+  const iterator = opened.value.outputs[Symbol.asyncIterator]();
+  credits.mockReturnValue({ usedPercent: 40, periodType: "five_hour" });
+  native.sessions[0]?.emitEvent({ type: "session.accountCredits.changed" });
+  let event = await iterator.next();
+  while (
+    event.value?.kind === "event" &&
+    event.value.event.type !== "session.accountCredits.changed"
+  ) {
+    event = await iterator.next();
+  }
+  expect(event.value).toMatchObject({
+    kind: "event",
+    event: { type: "session.accountCredits.changed" },
+  });
+  expect(client.credits()).toEqual({ usedPercent: 40, periodType: "five_hour" });
+});
+
 it("returns no credits when the native adapter has no credits capability", async () => {
   const { client } = await fixture(false);
   await expect(client.refreshCredits()).resolves.toBeNull();

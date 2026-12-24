@@ -354,6 +354,89 @@ describe("Grok account discovery", () => {
     }
   });
 
+  it("shares one usage command when account and Composer reads use different abort signals", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "grok shared signals "));
+    const accountAbort = new AbortController();
+    const creditsAbort = new AbortController();
+    try {
+      const fixture = await unifiedFixture(
+        home,
+        `
+        const fs = require("node:fs"), path = require("node:path");
+        fs.appendFileSync(path.join(process.env.GROK_HOME, "runs"), "1");
+        setTimeout(() => console.log(JSON.stringify({ status: "ok", period: "weekly",
+          usedPercent: 21, resetsAt: "2099-09-08T00:00:00Z" })), 300);
+      `,
+      );
+      const cache = {};
+      const account = fetchGrokAccount({
+        ...fixture,
+        unifiedCache: cache,
+        signal: accountAbort.signal,
+      });
+      const runs = path.join(home, "runs");
+      await vi.waitFor(async () => expect(await readFile(runs, "utf8")).toBe("1"));
+      const credits = fetchGrokCredits({
+        ...fixture,
+        unifiedCache: cache,
+        signal: creditsAbort.signal,
+      });
+      expect((await account)?.credits?.usedPercent).toBe(21);
+      expect((await credits)?.usedPercent).toBe(21);
+      expect(await readFile(runs, "utf8")).toBe("1");
+    } finally {
+      accountAbort.abort();
+      creditsAbort.abort();
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("stops waiting for a superseded quota refresh that never finishes", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "grok superseded "));
+    try {
+      const fixture = await unifiedFixture(home, "console.log(process.env.USAGE);");
+      const options = {
+        ...fixture,
+        unifiedCache: {},
+        environment: {
+          ...fixture.environment,
+          USAGE: JSON.stringify({
+            status: "ok",
+            period: "weekly",
+            usedPercent: 21,
+            resetsAt: "2099-09-08T00:00:00Z",
+          }),
+        },
+      };
+      let reads = 0;
+      const hung = Promise.withResolvers<string>();
+      const account = fetchGrokAccount({
+        ...options,
+        async readAuthFile(file) {
+          const raw = await readFile(file, "utf8");
+          if (++reads === 2) {
+            void fetchGrokCredits({
+              ...options,
+              readAuthFile: () => hung.promise,
+            });
+          }
+          return raw;
+        },
+      });
+      await expect(
+        Promise.race([
+          account,
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error("superseded wait stayed open")), 9_500),
+          ),
+        ]),
+      ).resolves.toBeNull();
+      hung.resolve(await readFile(path.join(home, "auth.json"), "utf8"));
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  }, 15_000);
+
   it.each(["pending", "completed", "failed", "switched"])(
     "uses only the latest same-login quota when a later Composer refresh is %s",
     async (state) => {

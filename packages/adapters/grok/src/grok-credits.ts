@@ -14,7 +14,7 @@ export const GROK_CREDITS_ENDPOINT = "https://cli-chat-proxy.grok.com/v1/billing
 export const GROK_SETTINGS_ENDPOINT = "https://cli-chat-proxy.grok.com/v1/settings";
 const REQUEST_TIMEOUT_MS = 15_000;
 // Leave room for process cleanup inside the Host's 12s inspection.
-const USAGE_TIMEOUT_MS = 8_000;
+export const USAGE_TIMEOUT_MS = 8_000;
 // A silent notification can arrive after the Host cache expires, between orb polls.
 const ORB_REFRESH_MS = 12 * 60_000;
 /** The plan is optional decoration, so it never delays the quota for long. */
@@ -49,7 +49,8 @@ export interface UnifiedQuotaCache {
   cleanup?: Promise<void>;
   usage?: {
     login: string;
-    signal: AbortSignal | undefined;
+    abort: AbortController;
+    waiters: number;
     result: Promise<HarnessAccountSnapshot | null>;
   };
   entry?: {
@@ -288,6 +289,10 @@ function readUsage(
     const chunks: Buffer[] = [];
     let bytes = 0;
     let done = false;
+    let closed = false;
+    child.once("close", () => {
+      closed = true;
+    });
     const timer = setTimeout(stop, USAGE_TIMEOUT_MS);
     function finish(output: string | null) {
       if (done) return;
@@ -296,19 +301,18 @@ function readUsage(
       signal?.removeEventListener("abort", stop);
       if (output === null) {
         if (process.platform === "win32") {
-          if (child.pid && child.exitCode === null && child.signalCode === null) {
-            // A deadline answers the caller immediately. Do not start a second
-            // command until Windows closes the previous supervisor and its pipes.
-            if (unifiedCache) {
-              unifiedCache.cleanup = new Promise<void>((released) => {
-                child.once("close", () => {
-                  delete unifiedCache.cleanup;
-                  released();
-                });
+          // A deadline answers the caller immediately. Do not start a second
+          // command until Windows closes the previous supervisor and its pipes,
+          // even if the supervisor itself has already exited.
+          if (unifiedCache && child.pid && !closed) {
+            unifiedCache.cleanup = new Promise<void>((released) => {
+              child.once("close", () => {
+                delete unifiedCache.cleanup;
+                released();
               });
-            }
-            child.kill();
+            });
           }
+          if (child.pid && child.exitCode === null && child.signalCode === null) child.kill();
         } else if (child.pid) {
           try {
             process.kill(-child.pid, "SIGKILL");
@@ -421,6 +425,31 @@ async function unifiedAccount(
   };
 }
 
+async function waitForRefresh(
+  cache: UnifiedQuotaCache,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  const refresh = cache.refresh;
+  if (!refresh) return;
+  let timer: NodeJS.Timeout | undefined;
+  const aborted = Promise.withResolvers<void>();
+  const onAbort = () => aborted.resolve();
+  try {
+    if (signal?.aborted) return;
+    signal?.addEventListener("abort", onAbort, { once: true });
+    await Promise.race([
+      refresh,
+      aborted.promise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, USAGE_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+
 // Share only the command that's still running. Each reader rechecks the login
 // before committing, and a refresh after command completion gets a new sample.
 function readUnifiedQuota(
@@ -431,13 +460,49 @@ function readUnifiedQuota(
 ) {
   const cache = input.unifiedCache;
   if (!cache) return unifiedAccount(auth, environment, input);
-  const active = cache.usage;
-  if (active?.login === login && active.signal === input.signal) return active.result;
-  const result = unifiedAccount(auth, environment, input).finally(() => {
-    if (cache.usage?.result === result) delete cache.usage;
+  let active = cache.usage;
+  if (!active || active.login !== login) {
+    const abort = new AbortController();
+    const result = unifiedAccount(auth, environment, { ...input, signal: abort.signal }).finally(
+      () => {
+        if (cache.usage?.result === result) delete cache.usage;
+      },
+    );
+    active = { login, abort, waiters: 0, result };
+    cache.usage = active;
+  }
+  const shared = active;
+  shared.waiters += 1;
+  return new Promise<HarnessAccountSnapshot | null>((resolve) => {
+    let settled = false;
+    const release = (abortCommand: boolean) => {
+      if (settled) return;
+      settled = true;
+      input.signal?.removeEventListener("abort", onAbort);
+      shared.waiters -= 1;
+      if (abortCommand && shared.waiters === 0) shared.abort.abort();
+    };
+    const onAbort = () => {
+      release(true);
+      resolve(null);
+    };
+    if (input.signal?.aborted) {
+      onAbort();
+      return;
+    }
+    input.signal?.addEventListener("abort", onAbort, { once: true });
+    void shared.result.then(
+      (account) => {
+        const aborted = input.signal?.aborted === true;
+        release(aborted);
+        resolve(aborted ? null : account);
+      },
+      () => {
+        release(false);
+        resolve(null);
+      },
+    );
   });
-  cache.usage = { login, signal: input.signal, result };
-  return result;
 }
 
 export async function fetchGrokAccount(
@@ -485,7 +550,8 @@ export async function fetchGrokAccount(
         // Composer reads the shared snapshot itself. An account caller needs the
         // winning result, but must never commit its own superseded reading.
         if (input.includePlan === false) return null;
-        while (cache.refresh && !input.signal?.aborted) await cache.refresh;
+        await waitForRefresh(cache, input.signal);
+        if (cache.refresh) return null;
         const latest = cache.entry?.unified;
         return !input.signal?.aborted &&
           latest?.login === login &&

@@ -43,6 +43,20 @@ describe("read-only Harness accounts", () => {
     expect((await cache.inspect(native, [])).account).toBeNull();
   });
 
+  it("drops the cached snapshot when an async login version changes", async () => {
+    let version = "first";
+    const inspectAccount = vi.fn(async () => (version === "first" ? snapshot : null));
+    const native = Object.assign(adapter("grok"), {
+      inspectAccount,
+      accountCacheVersion: async () => version,
+    });
+    const cache = new HarnessAccountInspectionCache();
+    expect((await cache.inspect(native, [], true)).account).toEqual(snapshot);
+    version = "second";
+    expect((await cache.inspect(native, [])).account).toBeNull();
+    expect(inspectAccount).toHaveBeenCalledTimes(2);
+  });
+
   it("lists only progressive account sources with their plugin display names", () => {
     const ready = Object.assign(adapter("sample-agent"), {
       inspectAccount: vi.fn(async () => snapshot),

@@ -131,6 +131,20 @@ function accountCacheVersion(adapter: HarnessAdapter) {
   }
 }
 
+function isAccountCacheVersionPromise(
+  version: ReturnType<typeof accountCacheVersion>,
+): version is Promise<string | null> {
+  return typeof version === "object" && version !== null && "then" in version;
+}
+
+async function resolvedAccountCacheVersion(adapter: HarnessAdapter) {
+  try {
+    return await adapter.accountCacheVersion?.();
+  } catch {
+    return Symbol();
+  }
+}
+
 const NO_CREDENTIAL_REFRESH_SUFFIX = "\0no-credential-refresh";
 
 function harnessAccountCacheKey(harnessId: HarnessId, allowCredentialRefresh: boolean): string {
@@ -195,6 +209,22 @@ export class HarnessAccountInspectionCache {
     options?: InspectHarnessAccountInput,
   ): Promise<HarnessAccountInspectResult> {
     const version = accountCacheVersion(adapter);
+    if (isAccountCacheVersionPromise(version)) {
+      return version.then(
+        (resolved) => this.#inspect(adapter, descriptors, refresh, options, resolved),
+        () => this.#inspect(adapter, descriptors, refresh, options, Symbol()),
+      );
+    }
+    return this.#inspect(adapter, descriptors, refresh, options, version);
+  }
+
+  #inspect(
+    adapter: HarnessAdapter,
+    descriptors: readonly HarnessPluginDescriptor[],
+    refresh: boolean,
+    options: InspectHarnessAccountInput | undefined,
+    version: string | null | symbol | undefined,
+  ): Promise<HarnessAccountInspectResult> {
     if (version !== undefined && version !== this.#versions.get(adapter.harnessId)) {
       this.invalidate(adapter.harnessId);
       this.#versions.set(adapter.harnessId, version);
@@ -216,8 +246,8 @@ export class HarnessAccountInspectionCache {
         ...(options?.allowCredentialRefresh === false ? { allowCredentialRefresh: false } : {}),
       },
     )
-      .then((result) => {
-        if (version !== undefined && version !== accountCacheVersion(adapter)) {
+      .then(async (result) => {
+        if (version !== undefined && version !== (await resolvedAccountCacheVersion(adapter))) {
           return { harnessId: result.harnessId, harnessName: result.harnessName, account: null };
         }
         // Only the flight still registered for this Harness may write back: one that
