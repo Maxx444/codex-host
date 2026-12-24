@@ -55,46 +55,6 @@ describe("Grok account discovery", () => {
     return { ...(await createQuotaFixture(home, source)), now };
   }
 
-  it("stops a usage descendant holding stdout after its wrapper exits", async () => {
-    const home = await mkdtemp(path.join(os.tmpdir(), "grok orphan "));
-    const controller = new AbortController();
-    try {
-      const fixture = await unifiedFixture(
-        home,
-        `
-        const child = require("node:child_process").spawn(process.execPath, ["-e",
-          'setTimeout(() => process.exit(1), 10000)'], { stdio: "inherit", detached: process.platform === "win32", windowsHide: true });
-        const fs = require("node:fs"), path = require("node:path");
-        const file = path.join(process.env.GROK_HOME, "pid");
-        fs.writeFileSync(file, String(child.pid));
-        const gate = setInterval(() => {
-          if (fs.existsSync(file + ".release")) clearInterval(gate);
-        }, 10);
-        setTimeout(() => process.exit(1), 10000).unref();
-        child.unref();
-      `,
-      );
-      const result = fetchGrokAccount({ ...fixture, signal: controller.signal });
-      const pid = await vi.waitFor(
-        async () => {
-          const value = Number(await readFile(path.join(home, "pid"), "utf8"));
-          expect(value).toBeGreaterThan(0);
-          return value;
-        },
-        { timeout: 3000 },
-      );
-      expect(() => process.kill(pid, 0)).not.toThrow();
-      await writeFile(path.join(home, "pid.release"), "");
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      controller.abort();
-      expect(await result).toBeNull();
-      await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 4000 });
-    } finally {
-      controller.abort();
-      await rm(home, { recursive: true, force: true });
-    }
-  });
-
   it.each(["abort", "deadline", "overflow"])(
     "stops the wrapped usage process on %s",
     async (reason) => {
@@ -273,11 +233,8 @@ describe("Grok account discovery", () => {
     try {
       const original = await readFile(file);
       expect((await adapter.refreshCredits())?.usedPercent).toBe(21);
-      const version = adapter.accountCacheVersion();
-      expect(version).not.toBeNull();
       await writeFile(path.join(home, "switch"), "1");
       expect(await adapter.inspectAccount()).toBeNull();
-      expect(adapter.accountCacheVersion()).not.toBe(version);
       expect(adapter.credits()).toBeNull();
       await writeFile(file, original);
       expect(await adapter.refreshCredits()).toBeNull();
@@ -353,54 +310,6 @@ describe("Grok account discovery", () => {
       await rm(home, { recursive: true, force: true });
     }
   });
-
-  it.each(["pending", "completed", "failed", "switched"])(
-    "uses only the latest same-login quota when a later Composer refresh is %s",
-    async (state) => {
-      const home = await mkdtemp(path.join(os.tmpdir(), "grok overlap "));
-      try {
-        const fixture = await unifiedFixture(home, "console.log(process.env.USAGE);");
-        const options = { ...fixture, unifiedCache: {} };
-        const environment = (usedPercent: number) => ({
-          ...fixture.environment,
-          USAGE: JSON.stringify({
-            status: "ok",
-            period: "weekly",
-            usedPercent,
-            resetsAt: zeroUsageConfig.currentPeriod.end,
-            plan: "Premium",
-          }),
-        });
-        let composer: ReturnType<typeof fetchGrokCredits> | undefined;
-        let reads = 0;
-        const account = await fetchGrokAccount({
-          ...options,
-          environment: environment(21),
-          async readAuthFile(file) {
-            const raw = await readFile(file, "utf8");
-            // Start Composer after the first CLI succeeds, before its login check returns.
-            if (++reads === 2) {
-              composer = fetchGrokCredits({
-                ...options,
-                environment: environment(state === "failed" ? -1 : 42),
-              });
-              if (state !== "pending") await composer;
-              if (state === "switched") await writeFile(file, raw.replace("fixture-only", "other"));
-            }
-            return raw;
-          },
-        });
-        expect((await composer)?.usedPercent).toBe(state === "failed" ? undefined : 42);
-        if (state === "failed" || state === "switched") expect(account).toBeNull();
-        else expect(account).toMatchObject({ plan: "Premium", credits: { usedPercent: 42 } });
-        expect(await fetchGrokAccount({ ...options, allowCredentialRefresh: false })).toEqual(
-          account,
-        );
-      } finally {
-        await rm(home, { recursive: true, force: true });
-      }
-    },
-  );
 
   it("does not resurrect a previous quota after a failed active refresh", async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "grok refresh "));

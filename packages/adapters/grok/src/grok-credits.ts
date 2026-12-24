@@ -45,13 +45,7 @@ export interface FetchGrokCreditsInput {
 }
 
 export interface UnifiedQuotaCache {
-  refresh?: Promise<void>;
-  cleanup?: Promise<void>;
-  usage?: {
-    login: string;
-    signal: AbortSignal | undefined;
-    result: Promise<HarnessAccountSnapshot | null>;
-  };
+  pending?: Promise<HarnessAccountSnapshot | null>;
   entry?: {
     snapshot: GrokCreditsSnapshot;
     unified?: {
@@ -230,60 +224,21 @@ function selectAccessToken(
   return null;
 }
 
-// The supervisor owns a private kill-on-close Job before it starts the CLI.
-// A .cmd shim can exit while descendants still hold its output pipes. Use only
-// the supervisor handle for cancellation, never a possibly recycled PID.
-const windowsUsageJob = `
-$ErrorActionPreference = "Stop"
-Add-Type -Name Job -Namespace Grok -MemberDefinition '
-[DllImport("kernel32.dll")] public static extern IntPtr CreateJobObjectW(IntPtr attributes, IntPtr name);
-[DllImport("kernel32.dll")] public static extern bool SetInformationJobObject(IntPtr job, int kind, byte[] info, int size);
-[DllImport("kernel32.dll")] public static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);'
-$job = [Grok.Job]::CreateJobObjectW(0, 0)
-# JOBOBJECT_EXTENDED_LIMIT_INFORMATION, LimitFlags at byte 16, KILL_ON_JOB_CLOSE (0x2000).
-$limits = New-Object byte[] 144
-$limits[17] = 32
-if (![Grok.Job]::SetInformationJobObject($job, 9, $limits, $limits.Length)) { exit 1 }
-if (![Grok.Job]::AssignProcessToJobObject($job, [Diagnostics.Process]::GetCurrentProcess().Handle)) { exit 1 }
-$info = New-Object Diagnostics.ProcessStartInfo
-$info.UseShellExecute = $false
-$info.FileName = $env:CODEXHOST_USAGE_COMMAND
-$info.Arguments = $env:CODEXHOST_USAGE_ARGUMENTS
-$env:CODEXHOST_USAGE_COMMAND = $env:CODEXHOST_USAGE_ARGUMENTS = $null
-$p = [Diagnostics.Process]::Start($info)
-$p.WaitForExit()
-exit $p.ExitCode
-`;
-
 function readUsage(
   executable: string,
   env: NodeJS.ProcessEnv,
-  { signal, unifiedCache }: FetchGrokAccountInput,
+  { signal }: FetchGrokAccountInput,
 ): Promise<string | null> {
   const invocation = commandInvocation(executable, ["usage", "--json"], env);
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve(null);
-    let { command, arguments: args } = invocation;
-    if (process.platform === "win32") {
-      const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
-      env = {
-        SystemRoot: systemRoot,
-        TEMP: os.tmpdir(),
-        TMP: os.tmpdir(),
-        ...env,
-        CODEXHOST_USAGE_COMMAND:
-          command === "cmd.exe" ? path.join(systemRoot, "System32", command) : command,
-        CODEXHOST_USAGE_ARGUMENTS: args.join(" "),
-      };
-      command = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-      args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", windowsUsageJob];
-    }
-    const child = spawn(command, args, {
+    const child = spawn(invocation.command, invocation.arguments, {
       cwd: os.homedir(),
       env,
       detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
+      windowsVerbatimArguments: invocation.windowsVerbatimArguments,
     });
     const chunks: Buffer[] = [];
     let bytes = 0;
@@ -295,21 +250,8 @@ function readUsage(
       clearTimeout(timer);
       signal?.removeEventListener("abort", stop);
       if (output === null) {
-        if (process.platform === "win32") {
-          if (child.pid && child.exitCode === null && child.signalCode === null) {
-            // A deadline answers the caller immediately. Do not start a second
-            // command until Windows closes the previous supervisor and its pipes.
-            if (unifiedCache) {
-              unifiedCache.cleanup = new Promise<void>((released) => {
-                child.once("close", () => {
-                  delete unifiedCache.cleanup;
-                  released();
-                });
-              });
-            }
-            child.kill();
-          }
-        } else if (child.pid) {
+        if (process.platform === "win32") child.kill();
+        else if (child.pid) {
           try {
             process.kill(-child.pid, "SIGKILL");
           } catch {
@@ -383,22 +325,6 @@ async function unifiedAccount(
   for (const name of Object.keys(env)) {
     if (/^CODEXHOST_(CLIENT|RUNTIME)_/iu.test(name)) delete env[name];
   }
-  // A stuck supervisor must never carry the next call beyond the Host deadline.
-  if (input.unifiedCache?.cleanup) {
-    const cleanup = input.unifiedCache.cleanup;
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      const released = await Promise.race([
-        cleanup.then(() => true),
-        new Promise<boolean>((done) => {
-          timer = setTimeout(() => done(false), 1_000);
-        }),
-      ]);
-      if (!released) return null;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
   const output = await readUsage(executable, env, input);
   if (output === null) return null;
   const usage: unknown = JSON.parse(output);
@@ -421,32 +347,30 @@ async function unifiedAccount(
   };
 }
 
-// Share only the command that's still running. Each reader rechecks the login
-// before committing, and a refresh after command completion gets a new sample.
-function readUnifiedQuota(
-  login: string,
-  auth: unknown,
-  environment: NodeJS.ProcessEnv,
-  input: FetchGrokAccountInput,
-) {
-  const cache = input.unifiedCache;
-  if (!cache) return unifiedAccount(auth, environment, input);
-  const active = cache.usage;
-  if (active?.login === login && active.signal === input.signal) return active.result;
-  const result = unifiedAccount(auth, environment, input).finally(() => {
-    if (cache.usage?.result === result) delete cache.usage;
-  });
-  cache.usage = { login, signal: input.signal, result };
-  return result;
-}
-
 export async function fetchGrokAccount(
   input: FetchGrokAccountInput = {},
 ): Promise<HarnessAccountSnapshot | null> {
   const cache = input.unifiedCache;
-  const refresh =
-    cache && input.allowCredentialRefresh !== false ? Promise.withResolvers<void>() : undefined;
-  if (cache && refresh) cache.refresh = refresh.promise;
+  const project = (account: HarnessAccountSnapshot | null) => {
+    if (!account) return null;
+    return input.includePlan === false ? { credits: account.credits } : structuredClone(account);
+  };
+  // Read-only callers reuse the committed snapshot and never start or join a CLI read.
+  if (input.allowCredentialRefresh === false) return project(await readGrokAccount(input));
+  if (cache?.pending) return project(await cache.pending);
+  const pending = readGrokAccount(input);
+  if (cache) cache.pending = pending;
+  try {
+    return project(await pending);
+  } finally {
+    if (cache?.pending === pending) delete cache.pending;
+  }
+}
+
+async function readGrokAccount(
+  input: FetchGrokAccountInput,
+): Promise<HarnessAccountSnapshot | null> {
+  const cache = input.unifiedCache;
   let next: UnifiedQuotaCache["entry"];
   try {
     const environment = input.environment ?? process.env;
@@ -476,27 +400,13 @@ export async function fetchGrokAccount(
           ? structuredClone(entry.account)
           : null;
       }
-      const account = await readUnifiedQuota(login, auth, environment, input);
+      const account = await unifiedAccount(auth, environment, input);
       if (!account) return null;
-      // An external CLI login change bypasses the Adapter's auth generation.
-      const version = cache ? authVersion(authPath) : null;
       if ((await readAuth()) !== raw || input.signal?.aborted) return null;
-      if (cache && cache.refresh !== refresh?.promise) {
-        // Composer reads the shared snapshot itself. An account caller needs the
-        // winning result, but must never commit its own superseded reading.
-        if (input.includePlan === false) return null;
-        while (cache.refresh && !input.signal?.aborted) await cache.refresh;
-        const latest = cache.entry?.unified;
-        return !input.signal?.aborted &&
-          latest?.login === login &&
-          latest.until > (input.now?.getTime() ?? Date.now()) &&
-          latest.isCurrent()
-          ? structuredClone(latest.account)
-          : null;
-      }
       if (cache && account.credits?.resetsAt) {
         const snapshot = creditsSnapshot(account.credits, now);
         if (!snapshot) return null;
+        const version = authVersion(authPath);
         next = {
           snapshot,
           unified: {
@@ -507,7 +417,7 @@ export async function fetchGrokAccount(
           },
         };
       }
-      return input.includePlan === false ? { credits: account.credits } : account;
+      return account;
     }
     const fetchImpl = input.fetch ?? fetch;
     const request = (url: string, timeoutMs: number): Promise<Response> =>
@@ -552,13 +462,10 @@ export async function fetchGrokAccount(
   } catch {
     return null;
   } finally {
-    // Account inspection and Composer refreshes share a single ordered commit point.
-    if (cache && refresh && cache.refresh === refresh.promise) {
-      delete cache.refresh;
+    if (cache) {
       if (next) cache.entry = next;
-      else delete cache.entry;
+      else if (input.allowCredentialRefresh !== false) delete cache.entry;
     }
-    refresh?.resolve();
   }
 }
 

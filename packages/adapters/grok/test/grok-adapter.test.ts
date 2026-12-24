@@ -2555,34 +2555,7 @@ describe("Grok Adapter ACP projection", () => {
     }
   });
 
-  it("clears Composer quota when the native Grok login changes between turns", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "grok-login-"));
-    const fixture = await unifiedFixture(
-      root,
-      `console.log(JSON.stringify({
-      status: "ok", period: "weekly", usedPercent: 21, resetsAt: "2099-09-08T00:00:00Z"
-    }));`,
-    );
-    const adapter = new GrokAdapter(fixture, {
-      createTransport: () => new FakeGrokTransport(),
-      randomUUID: () => "login-test",
-    });
-    try {
-      const opened = await adapter.open({ kind: "create", cwd: root });
-      if (!opened.ok) throw new Error(opened.error.message);
-      expect((await adapter.refreshCredits())?.usedPercent).toBe(21);
-      const iterator = opened.value.outputs[Symbol.asyncIterator]();
-      const changed = nextEvent(iterator);
-      await writeFile(path.join(root, "auth.json"), "{}");
-      expect((await changed).type).toBe("session.accountCredits.changed");
-      expect(adapter.credits()).toBeNull();
-    } finally {
-      await adapter.close();
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-
-  it.each(["expiry", "overlap", "overlap failure"])(
+  it.each(["expiry", "failure"])(
     "notifies after post-Turn quota %s",
     async (mode) => {
       const root = await mkdtemp(path.join(os.tmpdir(), "grok-notify-"));
@@ -2603,9 +2576,7 @@ describe("Grok Adapter ACP projection", () => {
           randomUUID: () => "quota-test",
         },
       );
-      const started = Promise.withResolvers<void>();
       const releaseTurn = Promise.withResolvers<void>();
-      const releaseAccount = Promise.withResolvers<void>();
       const fetch = quota.fetchGrokAccount;
       const spy = vi.spyOn(quota, "fetchGrokAccount");
       try {
@@ -2624,13 +2595,9 @@ describe("Grok Adapter ACP projection", () => {
         spy.mockImplementation((input) =>
           fetch({
             ...input,
-            environment: { ...environment, USAGE: mode === "overlap" ? usage(42) : "invalid" },
+            environment: { ...environment, USAGE: "invalid" },
             readAuthFile: async (file) => {
               if (input?.includePlan === false) await releaseTurn.promise;
-              else {
-                started.resolve();
-                await releaseAccount.promise;
-              }
               return readFile(file, "utf8");
             },
           }),
@@ -2644,19 +2611,14 @@ describe("Grok Adapter ACP projection", () => {
           type: event.type,
           used: adapter.credits()?.usedPercent,
         }));
-        const account = mode === "expiry" ? null : adapter.inspectAccount();
-        if (account) await started.promise;
         releaseTurn.resolve();
         await refresh;
-        releaseAccount.resolve();
-        await account;
         expect(await changed).toEqual({
           type: "session.accountCredits.changed",
-          used: mode === "overlap" ? 42 : undefined,
+          used: undefined,
         });
       } finally {
         releaseTurn.resolve();
-        releaseAccount.resolve();
         spy.mockRestore();
         vi.useRealTimers();
         await adapter.close();

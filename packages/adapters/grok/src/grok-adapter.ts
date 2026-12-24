@@ -1683,11 +1683,7 @@ export class GrokAdapter implements HarnessAdapter {
       ...(options.environment ? { environment: options.environment } : {}),
       dependencies: this.#dependencies,
       effectiveEnvironment: () => this.#effectiveEnvironment(),
-      hasSessions: () => this.#sessions.size > 0,
       isClosed: () => this.#closePromise !== null,
-      notifyCreditsChanged: () => {
-        for (const session of this.#sessions) session.notifyCreditsChanged();
-      },
     });
     this.#authCapability = new GrokAuthCapability({
       environment: () => ({ ...process.env, ...this.#environment }),
@@ -1740,10 +1736,6 @@ export class GrokAdapter implements HarnessAdapter {
     this.#quota.invalidate();
     this.#inspectionCache.clear();
     this.#inspectionGeneration++;
-  }
-
-  accountCacheVersion(): string | null {
-    return this.#quota.accountCacheVersion();
   }
 
   inspectAccount(input?: InspectHarnessAccountInput): Promise<HarnessAccountSnapshot | null> {
